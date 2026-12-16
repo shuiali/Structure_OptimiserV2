@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -17,10 +18,13 @@ DIST = FRONTEND / "dist"
 def ensure_frontend_built() -> None:
     if DIST.exists() and (DIST / "index.html").exists():
         return
+    npm = shutil.which("npm")
+    if npm is None:
+        raise FileNotFoundError("npm executable not found on PATH; install Node.js to build the frontend.")
     print("[start.py] Building frontend bundle...")
-    if not (FRONTEND / "node_modules").exists():
-        subprocess.run(["npm", "install"], cwd=str(FRONTEND), check=True)
-    subprocess.run(["npm", "run", "build"], cwd=str(FRONTEND), check=True)
+    if not (FRONTEND / "node_modules" / ".bin").exists():
+        subprocess.run([npm, "install"], cwd=str(FRONTEND), check=True)
+    subprocess.run([npm, "run", "build"], cwd=str(FRONTEND), check=True)
 
 
 def main() -> None:
