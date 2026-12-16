@@ -1,33 +1,38 @@
-"""Live Tastytrade OAuth2/DXLink Feed + Synthetic Multi-Expiration Chain Generator.
-
-Implements:
-  1. No ±2% Strike Wall (full ±span coverage with inner ±2% kept dense and outer strided).
-  2. Closed-Market Spot Anchor (put-call parity front forward implied spot + weekend 16:00 ET DTE anchor).
-  3. Crossed / zero-ask quote rejection and exact Black-76 IV calibration.
-"""
+"""Immutable Full-Matrix Market Feed (Live Tastytrade DXLink + Deterministic Synthetic)."""
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import math
 import os
-from datetime import date, datetime, time, timedelta
-from typing import Dict, List, Optional, Sequence, Tuple
-from zoneinfo import ZoneInfo
+import time
+from collections import OrderedDict
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
-from backend.pricing import (
-    black76_greeks,
-    black76_price,
-    detect_discrete_dividends_and_carry,
-    extract_expiration_forward,
-    solve_black76_iv,
-)
+import numpy as np
 
-ET_TZ = ZoneInfo("America/New_York")
-INDEX_SYMBOLS = {"SPX", "XSP", "NDX", "RUT", "VIX", "DJX", "OEX"}
+from backend import clock, core_bridge, pricing, volstats
+
+DTE_MIN = 4
+DTE_MAX = 100
+DELTA_MIN = 0.05
+DELTA_MAX = 0.85
+MAX_REL_SPREAD = 0.35
+MIN_ABS_SPREAD_ALLOW = 0.10
+MIN_OI = 5
+STREAM_CHUNK_SIZE = 500
+STREAM_HARD_TIMEOUT_S = 25.0
+STREAM_IDLE_DONE_S = 2.0
+MIN_COVERAGE_PCT = 90.0
 DEFAULT_RISK_FREE_RATE = 0.045
 
+INDEX_SYMBOLS = {"SPX", "XSP", "NDX", "RUT", "VIX", "DJX", "OEX"}
+
 SYNTHETIC_DEFAULTS: Dict[str, Tuple[float, float, float, float]] = {
-    # symbol: (spot, base_iv, div_yield, strike_step_inner)
+    # symbol: (spot, base_iv, div_yield, strike_step)
     "SPX": (5850.0, 0.165, 0.013, 15.0),
     "XSP": (585.0, 0.165, 0.013, 2.0),
     "SPY": (585.0, 0.165, 0.013, 2.0),
@@ -37,471 +42,606 @@ SYNTHETIC_DEFAULTS: Dict[str, Tuple[float, float, float, float]] = {
     "NDX": (20800.0, 0.215, 0.006, 50.0),
 }
 
-
-def get_market_clock(now_utc: Optional[datetime] = None) -> Tuple[datetime, bool, str]:
-    """Return (reference_time_et, market_open, status_label).
-
-    On weekends, anchors reference time to last Friday 16:00 ET so DTEs are deterministic.
-    """
-    now_et = (now_utc or datetime.now(ET_TZ)).astimezone(ET_TZ)
-    wd = now_et.weekday()  # 0=Mon .. 6=Sun
-    t_now = now_et.time()
-    market_open = (wd < 5) and (time(9, 30) <= t_now < time(16, 0))
-    if wd >= 5:
-        days_back = wd - 4
-        ref_date = (now_et - timedelta(days=days_back)).date()
-        ref_et = datetime.combine(ref_date, time(16, 0), tzinfo=ET_TZ)
-        return ref_et, False, f"Weekend (anchored to {ref_date.isoformat()} 16:00 ET)"
-    return now_et, market_open, ("Market Open" if market_open else "After-Hours / Closed")
+_SNAPSHOT_LRU: OrderedDict[str, dict] = OrderedDict()
+_LRU_MAX = 8
 
 
-def compute_dte(exp_date: date, ref_et: datetime) -> float:
-    """Exact calendar DTE to 16:00 ET expiration."""
-    exp_dt = datetime.combine(exp_date, time(16, 0), tzinfo=ET_TZ)
-    return max((exp_dt - ref_et).total_seconds() / 86400.0, 1.0 / 1440.0)
+class SnapshotIncomplete(RuntimeError):
+    """Raised when live DXLink quote coverage is below MIN_COVERAGE_PCT."""
+
+    def __init__(self, coverage_pct: float, received: int, expected: int) -> None:
+        self.coverage_pct = float(coverage_pct)
+        self.received = int(received)
+        self.expected = int(expected)
+        super().__init__(
+            f"Live snapshot incomplete: {coverage_pct:.1f}% coverage ({received}/{expected} quotes)"
+        )
 
 
-def filter_and_stride_strikes(
-    strikes: Sequence[float],
-    spot: float,
-    dte: float,
-    target_outer_per_side: int = 12,
-) -> List[float]:
-    """Mandatory Feed Fix #1: No ±2% Strike Wall.
-
-    Span = ±max(0.06 * spot, 2.5 * spot * 0.22 * sqrt(dte / 365)).
-    Keep EVERY strike inside ±2% of spot, and stride strikes outside ±2% so ~50-60 contracts/exp
-    cleanly cover 10Δ-90Δ without dropping wings or overloading DXLink.
-    """
-    span = max(0.06 * spot, 2.5 * spot * 0.22 * math.sqrt(max(dte, 1.0) / 365.0))
-    lo, hi = spot - span, spot + span
-    in_span = sorted({float(k) for k in strikes if lo <= float(k) <= hi})
-    inner_lo, inner_hi = spot * 0.98, spot * 1.02
-
-    left_outer = [k for k in in_span if k < inner_lo]
-    inner = [k for k in in_span if inner_lo <= k <= inner_hi]
-    right_outer = [k for k in in_span if k > inner_hi]
-
-    def _stride(arr: List[float], target: int, keep_right_edge: bool) -> List[float]:
-        if len(arr) <= target:
-            return arr
-        step = max(1, math.ceil(len(arr) / target))
-        picked = arr[::step]
-        if keep_right_edge and arr[-1] not in picked:
-            picked.append(arr[-1])
-        elif not keep_right_edge and arr[0] not in picked:
-            picked.insert(0, arr[0])
-        return sorted(set(picked))
-
-    return _stride(left_outer, target_outer_per_side, False) + inner + _stride(right_outer, target_outer_per_side, True)
+def put_cached_snapshot(snapshot: dict) -> None:
+    sid = snapshot["snapshot_id"]
+    if sid in _SNAPSHOT_LRU:
+        _SNAPSHOT_LRU.move_to_end(sid)
+    _SNAPSHOT_LRU[sid] = snapshot
+    while len(_SNAPSHOT_LRU) > _LRU_MAX:
+        _SNAPSHOT_LRU.popitem(last=False)
 
 
-def _calibrate_chain_snapshot(
+def get_cached_snapshot(snapshot_id: str) -> Optional[dict]:
+    snap = _SNAPSHOT_LRU.get(snapshot_id)
+    if snap is not None:
+        _SNAPSHOT_LRU.move_to_end(snapshot_id)
+    return snap
+
+
+def clear_snapshot_cache() -> None:
+    _SNAPSHOT_LRU.clear()
+
+
+def _passes_liquidity_filter(c: dict) -> bool:
+    bid = float(c.get("bid", 0.0))
+    ask = float(c.get("ask", 0.0))
+    if not (math.isfinite(bid) and math.isfinite(ask)):
+        return False
+    if bid <= 0.0 or ask <= bid:
+        return False
+    mid = 0.5 * (bid + ask)
+    spread = ask - bid
+    if spread > max(MAX_REL_SPREAD * mid, MIN_ABS_SPREAD_ALLOW):
+        return False
+    oi = c.get("open_interest")
+    if oi is not None and int(oi) < MIN_OI:
+        return False
+    return True
+
+
+def apply_convexity_guard(contracts: List[dict]) -> Tuple[List[dict], int]:
+    """Remove monotonicity and negative-cost executable butterfly violations."""
+    groups: Dict[Tuple[str, str], List[dict]] = {}
+    for c in contracts:
+        groups.setdefault((c["expiration"], c["option_type"]), []).append(c)
+
+    kept: List[dict] = []
+    removed_total = 0
+
+    for (exp, opt_type), grp in groups.items():
+        grp.sort(key=lambda x: float(x["strike"]))
+        changed = True
+        while changed and len(grp) >= 2:
+            changed = False
+            # 1. Monotonicity check
+            for i in range(len(grp) - 1):
+                c0 = grp[i]
+                c1 = grp[i + 1]
+                if opt_type == "C":
+                    if float(c1["bid"]) > float(c0["ask"]) + 1e-4 or float(c1["mid"]) > float(c0["mid"]) + 1e-4:
+                        grp.pop(i + 1)
+                        removed_total += 1
+                        changed = True
+                        break
+                else:
+                    if float(c1["ask"]) < float(c0["bid"]) - 1e-4 or float(c1["mid"]) < float(c0["mid"]) - 1e-4:
+                        grp.pop(i)
+                        removed_total += 1
+                        changed = True
+                        break
+            if changed or len(grp) < 3:
+                continue
+
+            # 2. Butterfly convexity check: w1 * ask(K1) + w3 * ask(K3) - bid(K2) >= -1e-4
+            for i in range(len(grp) - 2):
+                c1, c2, c3 = grp[i], grp[i + 1], grp[i + 2]
+                k1, k2, k3 = float(c1["strike"]), float(c2["strike"]), float(c3["strike"])
+                span = k3 - k1
+                if span <= 1e-9:
+                    continue
+                w1 = (k3 - k2) / span
+                w3 = (k2 - k1) / span
+                fly_cost = w1 * float(c1["ask"]) + w3 * float(c3["ask"]) - float(c2["bid"])
+                if fly_cost < -1e-4:
+                    grp.pop(i + 1)
+                    removed_total += 1
+                    changed = True
+                    break
+
+        kept.extend(grp)
+
+    kept.sort(key=lambda x: (x["expiration"], x["option_type"], float(x["strike"])))
+    return kept, removed_total
+
+
+def _canonical_snapshot_id(payload: dict) -> str:
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
+
+
+def build_chain_snapshot(
     symbol: str,
     source: str,
     raw_spot: float,
     raw_expirations: List[dict],
-    r: float,
-    ref_et: datetime,
+    rate: float,
+    rate_source: str,
+    as_of_et: datetime,
     market_open: bool,
-    clock_label: str,
+    vol_stats: dict,
+    coverage_pct: float = 100.0,
 ) -> dict:
-    """Apply quote filtering, forward extraction, spot anchor, dividend detection, and exact Black-76 IV."""
-    # Step 1: Reject crossed (bid > ask) or zero-ask quotes, build clean expiration list
-    exps_clean: List[dict] = []
-    for e in sorted(raw_expirations, key=lambda x: x["dte"]):
-        valid = []
+    """Filter, calibrate, anchor spot if closed, guard convexity, and freeze snapshot."""
+    dropped_liquidity = 0
+    exps_pre: List[dict] = []
+
+    for e in sorted(raw_expirations, key=lambda x: x["expiration"]):
+        clean: List[dict] = []
         for c in e["contracts"]:
-            bid = float(c["bid"])
-            ask = float(c["ask"])
-            if math.isnan(bid) or math.isnan(ask) or ask <= 0.0 or bid < 0.0 or bid > ask:
+            if not _passes_liquidity_filter(c):
+                dropped_liquidity += 1
                 continue
-            mid = 0.5 * (bid + ask)
-            if mid <= 0.0:
-                continue
-            c_copy = dict(c)
-            c_copy["bid"] = round(bid, 4)
-            c_copy["ask"] = round(ask, 4)
-            c_copy["mid"] = round(mid, 4)
-            valid.append(c_copy)
-        if len(valid) < 4:
-            continue
-        t_years = max(float(e["dte"]), 1.0 / 1440.0) / 365.0
-        fwd = extract_expiration_forward(valid, raw_spot, t_years, r)
-        exps_clean.append({
-            "expiration": e["expiration"],
-            "dte": float(e["dte"]),
-            "t_years": t_years,
-            "forward": fwd,
-            "contracts": valid,
-        })
+            cc = dict(c)
+            bid = float(cc["bid"])
+            ask = float(cc["ask"])
+            cc["bid"] = round(bid, 4)
+            cc["ask"] = round(ask, 4)
+            cc["mid"] = round(0.5 * (bid + ask), 4)
+            clean.append(cc)
+        if len(clean) >= 4:
+            exps_pre.append({
+                "expiration": e["expiration"],
+                "root": e.get("root", symbol.upper()),
+                "settlement_type": e.get("settlement_type"),
+                "t_tr": float(e["t_tr"]),
+                "t_cal": float(e["t_cal"]),
+                "dte_trading": float(e["t_tr"]) * clock.TRADING_DAYS_PER_YEAR,
+                "dte_calendar": float(e["t_cal"]) * clock.CALENDAR_DAYS_PER_YEAR,
+                "contracts": clean,
+            })
 
-    if not exps_clean:
-        raise ValueError(f"No valid option contracts available for {symbol}")
+    if not exps_pre:
+        raise ValueError(f"No liquid option contracts available for {symbol}")
 
-    # Step 2: Mandatory Feed Fix #2 — Closed-Market Spot Anchor
-    front = exps_clean[0]
-    s_imp = front["forward"] * math.exp(-r * front["t_years"])
-    rel_diff = abs(raw_spot - s_imp) / max(s_imp, 1e-6)
+    # First-pass forward extraction to check closed-hours S_imp anchor
+    effective_spot = float(raw_spot)
     spot_anchored = False
-    anchor_reason: Optional[str] = None
-    effective_spot = raw_spot
-    if (not market_open) or (rel_diff > 0.0025):
-        # Only anchor in LIVE mode or when drift > 0.25%
-        if source == "LIVE" or rel_diff > 0.0025:
-            effective_spot = s_imp
-            spot_anchored = True
-            if not market_open:
-                anchor_reason = f"{clock_label}: anchored spot {raw_spot:.2f} → parity {s_imp:.2f}"
+    front_e = exps_pre[0]
+    f_front = pricing._extract_atm_forward(front_e["contracts"], effective_spot, front_e["t_cal"], rate)
+    s_imp = f_front * math.exp(-rate * max(front_e["t_cal"], 0.0))
+    if not market_open and abs(s_imp - effective_spot) / max(effective_spot, 1e-6) > 0.0025:
+        effective_spot = float(s_imp)
+        spot_anchored = True
+
+    exps_cal, discrete_divs = pricing.calibrate_forwards_and_carry(exps_pre, effective_spot, rate)
+
+    # Filter by delta [0.05, 0.85] and apply convexity guard
+    dropped_delta = 0
+    convexity_removed = 0
+    final_exps: List[dict] = []
+
+    for e in exps_cal:
+        delta_ok: List[dict] = []
+        for c in e["contracts"]:
+            ad = abs(float(c["delta"]))
+            if DELTA_MIN <= ad <= DELTA_MAX:
+                delta_ok.append(c)
             else:
-                anchor_reason = f"Parity drift {rel_diff * 100:.2f}% > 0.25%: anchored {raw_spot:.2f} → {s_imp:.2f}"
+                dropped_delta += 1
+        guarded, conv_rem = apply_convexity_guard(delta_ok)
+        convexity_removed += conv_rem
+        if len(guarded) >= 2:
+            pricing.compute_local_skew_slopes(guarded)
+            e_out = dict(e)
+            e_out["contracts"] = guarded
+            final_exps.append(e_out)
 
-    # Re-extract forwards around effective_spot for clean ATM centering
-    for e in exps_clean:
-        e["forward"] = extract_expiration_forward(e["contracts"], effective_spot, e["t_years"], r)
+    if not final_exps:
+        raise ValueError(f"No contracts passed delta/convexity filters for {symbol}")
 
-    # Step 3: Discrete dividend detection + clamped residual carry
-    discrete_divs, carry_rate = detect_discrete_dividends_and_carry(exps_clean, effective_spot, r)
-
-    # Step 4: Exact Black-76 IV solve + ATM IV + T+0 analytical Greeks per contract
-    for e in exps_clean:
-        F_e = e["forward"]
-        T_e = e["t_years"]
-        dte_e = e["dte"]
-        for c in e["contracts"]:
-            iv_exact = solve_black76_iv(
-                c["mid"], F_e, float(c["strike"]), T_e, r, c["option_type"], fallback_iv=c.get("iv", 0.20)
-            )
-            g = black76_greeks(F_e, effective_spot, float(c["strike"]), T_e, dte_e, r, iv_exact, c["option_type"])
-            c["iv"] = float(iv_exact)
-            c["forward"] = float(F_e)
-            c["dte"] = float(dte_e)
-            c["expiration"] = e["expiration"]
-            c["delta"] = round(g.delta, 5)
-            c["gamma"] = round(g.gamma, 6)
-            c["theta"] = round(g.theta_day, 5)
-            c["vega"] = round(g.vega, 5)
-            c["weighted_vega"] = round(g.weighted_vega, 5)
-            c["volga"] = round(g.volga, 5)
-
-        # Compute clean ATM IV for this expiration (median IV of 2 closest strikes to F_e)
-        atm_sorted = sorted(e["contracts"], key=lambda x: abs(float(x["strike"]) - F_e))
-        atm_ivs = [c["iv"] for c in atm_sorted[:4] if 0.02 < c["iv"] < 3.0]
-        exp_atm_iv = float(sum(atm_ivs) / len(atm_ivs)) if atm_ivs else 0.20
-        e["atm_iv"] = float(exp_atm_iv)
-        e["forward"] = float(F_e)
-        e["dte"] = float(dte_e)
-        for c in e["contracts"]:
-            c["exp_atm_iv"] = e["atm_iv"]
-
-    return {
-        "symbol": symbol.upper(),
-        "source": source,
-        "raw_spot": round(raw_spot, 2),
-        "effective_spot": round(effective_spot, 2),
+    sessions = clock.export_sessions(as_of_et, days_ahead=120)
+    feed_audit = {
+        "coverage_pct": round(float(coverage_pct), 2),
+        "dropped_liquidity": dropped_liquidity,
+        "dropped_delta": dropped_delta,
+        "convexity_removed": convexity_removed,
         "spot_anchored": spot_anchored,
-        "anchor_reason": anchor_reason,
-        "market_open": market_open,
-        "as_of_et": ref_et.strftime("%Y-%m-%d %H:%M ET"),
-        "risk_free_rate": r,
-        "carry_rate": round(carry_rate, 6),
-        "discrete_dividends": discrete_divs,
-        "expirations": exps_clean,
+        "raw_spot": round(float(raw_spot), 4),
+        "effective_spot": round(float(effective_spot), 4),
     }
 
-
-def build_custom_synthetic_chain(
-    symbol: str,
-    spot: float,
-    exp_specs: Sequence[Tuple[float, float]],
-    r: float = DEFAULT_RISK_FREE_RATE,
-    div_yield: float = 0.013,
-    skew_slope: float = -0.35,
-    skew_curve: float = 0.40,
-    spread_bps: float = 0.008,
-    source: str = "SYNTHETIC_CONTANGO",
-    strike_step: Optional[float] = None,
-) -> dict:
-    """Build a clean deterministic synthetic option chain for any (dte, atm_iv) term structure."""
-    ref_et, market_open, clock_label = get_market_clock()
-    base_step = strike_step or (15.0 if spot >= 3000 else (5.0 if spot >= 1000 else (2.0 if spot >= 300 else 1.0)))
-    raw_exps: List[dict] = []
-
-    for dte, atm_iv in sorted(exp_specs, key=lambda x: x[0]):
-        T = max(dte, 1.0 / 1440.0) / 365.0
-        exp_date = (ref_et + timedelta(days=int(round(dte)))).date()
-        F_e = spot * math.exp((r - div_yield) * T)
-        span = max(0.06 * spot, 2.5 * spot * 0.22 * math.sqrt(max(dte, 1.0) / 365.0))
-        lo = math.floor((spot - span) / base_step) * base_step
-        hi = math.ceil((spot + span) / base_step) * base_step
-        all_strikes = []
-        k = lo
-        while k <= hi + 1e-9:
-            if k > 0:
-                all_strikes.append(round(k, 2))
-            k += base_step
-        strikes = filter_and_stride_strikes(all_strikes, spot, dte, target_outer_per_side=12)
-
-        contracts: List[dict] = []
-        sqrt_t = math.sqrt(T)
-        for K in strikes:
-            moneyness = math.log(K / F_e) / max(atm_iv * sqrt_t, 0.02)
-            # Clamp skew wings smoothly so no butterfly arbitrage
-            m_clamped = max(-3.0, min(3.0, moneyness))
-            iv_k = atm_iv * (1.0 + skew_slope * 0.16 * m_clamped + skew_curve * 0.028 * m_clamped * m_clamped)
-            iv_k = max(0.05, min(1.80, iv_k))
-            for opt_type in ("C", "P"):
-                mid = black76_price(F_e, K, T, r, iv_k, opt_type)
-                if mid < 0.05:
-                    continue
-                # Tight realistic spreads for liquid index/ETF options
-                min_tick = 0.10 if spot >= 2000 else 0.02
-                half_sp = max(0.5 * min_tick, 0.5 * spread_bps * mid + 0.03 * abs(m_clamped) * min_tick)
-                half_sp = min(half_sp, mid * 0.20)
-                bid = max(0.01, mid - half_sp)
-                ask = mid + half_sp
-                mid_final = 0.5 * (bid + ask)
-                sym_code = f"{symbol.upper()}_{exp_date.strftime('%y%m%d')}{opt_type}{int(round(K * 1000)):08d}"
-                contracts.append({
-                    "symbol": sym_code,
-                    "streamer_symbol": f".{sym_code}",
-                    "expiration": exp_date.isoformat(),
-                    "dte": float(dte),
-                    "strike": float(K),
-                    "option_type": opt_type,
-                    "bid": bid,
-                    "ask": ask,
-                    "mid": mid_final,
-                    "iv": iv_k,
-                    "open_interest": int(max(150, 4500 * math.exp(-0.4 * m_clamped * m_clamped))),
-                    "volume": int(max(40, 1800 * math.exp(-0.5 * m_clamped * m_clamped))),
-                    "multiplier": 100,
-                })
-        raw_exps.append({
-            "expiration": exp_date.isoformat(),
-            "dte": float(dte),
-            "contracts": contracts,
-        })
-
-    return _calibrate_chain_snapshot(
-        symbol=symbol,
-        source=source,
-        raw_spot=spot,
-        raw_expirations=raw_exps,
-        r=r,
-        ref_et=ref_et,
-        market_open=True,  # synthetic spot is exact parity
-        clock_label=clock_label,
-    )
+    snapshot = {
+        "symbol": symbol.upper(),
+        "source": source,
+        "spot": round(float(effective_spot), 4),
+        "raw_spot": round(float(raw_spot), 4),
+        "spot_anchored": spot_anchored,
+        "rate": float(rate),
+        "rate_source": rate_source,
+        "market_open": bool(market_open),
+        "as_of": as_of_et.isoformat(),
+        "clock": {
+            "as_of_et": as_of_et.isoformat(),
+            "market_open": bool(market_open),
+            "sessions": sessions,
+        },
+        "discrete_dividends": discrete_divs,
+        "vol_stats": vol_stats,
+        "feed_audit": feed_audit,
+        "expirations": final_exps,
+    }
+    snapshot["snapshot_id"] = _canonical_snapshot_id({
+        "symbol": snapshot["symbol"],
+        "source": snapshot["source"],
+        "as_of": snapshot["as_of"],
+        "spot": snapshot["spot"],
+        "expirations": [
+            {
+                "expiration": e["expiration"],
+                "contracts": [
+                    (c["strike"], c["option_type"], c["bid"], c["ask"])
+                    for c in e["contracts"]
+                ],
+            }
+            for e in final_exps
+        ],
+    })
+    put_cached_snapshot(snapshot)
+    return snapshot
 
 
 def generate_synthetic_chain(
     symbol: str = "SPX",
-    regime: str = "contango",
-    min_dte: int = 7,
-    max_dte: int = 45,
-    r: float = DEFAULT_RISK_FREE_RATE,
+    regime: str = "synthetic_contango",
+    seed: int = 42,
+    as_of: Optional[datetime] = None,
 ) -> dict:
-    """Generate a realistic multi-expiration synthetic chain (Normal Contango or Backwardation)."""
-    sym = symbol.upper()
-    spot, base_iv, div_y, step = SYNTHETIC_DEFAULTS.get(sym, (500.0, 0.24, 0.008, 2.5))
-    candidate_dtes = [5, 7, 10, 14, 17, 21, 28, 35, 42, 49, 56, 63]
-    dtes = [d for d in candidate_dtes if min_dte <= d <= max_dte]
-    if len(dtes) < 3:
-        lo = max(3, min_dte)
-        hi = max(lo + 14, max_dte)
-        dtes = sorted({lo, lo + (hi - lo) // 3, lo + 2 * (hi - lo) // 3, hi})
+    """Deterministic multi-expiration synthetic chain (full weekly + monthly, 5-95 DTE)."""
+    sym = symbol.upper().strip()
+    spot, base_iv, div_yield, step = SYNTHETIC_DEFAULTS.get(sym, (100.0, 0.25, 0.01, 2.0))
+    rate = DEFAULT_RISK_FREE_RATE
 
-    exp_specs: List[Tuple[float, float]] = []
-    for d in dtes:
-        t_norm = min(max((d - 7.0) / 35.0, 0.0), 1.5)
-        if regime.lower().startswith("back"):
-            # Backwardation: elevated front vol decaying smoothly with DTE
-            iv = base_iv * (1.55 - 0.42 * (1.0 - math.exp(-1.5 * t_norm)))
-            source = "SYNTHETIC_BACKWARDATION"
+    reg = regime.lower().strip()
+    if reg in ("synthetic_backwardation", "backwardation"):
+        term_slope = -0.055
+        src_label = "SYNTHETIC_BACKWARDATION"
+    elif reg in ("synthetic_flat", "flat"):
+        term_slope = 0.0
+        src_label = "SYNTHETIC_FLAT"
+    else:
+        term_slope = 0.045
+        src_label = "SYNTHETIC_CONTANGO"
+
+    if as_of is None:
+        # Deterministic default anchor on a regular trading day close
+        base_dt = datetime(2026, 5, 1, 16, 0, tzinfo=clock.ET)
+        as_of_et, market_open = clock.anchor_market_clock(base_dt)
+    else:
+        as_of_et, market_open = clock.anchor_market_clock(as_of)
+
+    # Build weekly + monthly expiries in [5, 95] calendar days
+    exp_dates: List[Tuple[date, str, str]] = []
+    d0 = as_of_et.date()
+    for cal_d in range(5, 96):
+        cand = d0 + timedelta(days=cal_d)
+        if clock.session_weight(cand) <= 0.0:
+            continue
+        # Fridays (weekly) + 3rd Friday AM for SPX + a few mid-week SPXW expiries
+        if cand.weekday() == 4:
+            is_third_fri = 15 <= cand.day <= 21
+            if sym == "SPX" and is_third_fri:
+                exp_dates.append((cand, "SPX", "AM"))
+            else:
+                exp_dates.append((cand, "SPXW" if sym == "SPX" else sym, "PM"))
+        elif sym == "SPX" and cand.weekday() in (0, 2) and cal_d <= 35:
+            exp_dates.append((cand, "SPXW", "PM"))
+
+    rng = np.random.default_rng(seed)
+    raw_exps: List[dict] = []
+
+    for exp_d, root, stype in exp_dates:
+        exp_ts = clock.expiry_timestamp_et(exp_d, root, stype)
+        t_tr = clock.tau_trading(as_of_et, exp_ts)
+        t_cal = clock.tau_calendar(as_of_et, exp_ts)
+        if t_tr <= 1e-4 or t_cal <= 1e-4:
+            continue
+
+        fwd = spot * math.exp((rate - div_yield) * t_cal)
+        atm_iv = max(0.06, base_iv + term_slope * math.exp(-t_cal * 6.0) * (-1.0 if term_slope > 0 else 1.0) + term_slope * (0.3 if term_slope > 0 else 0.0))
+        if term_slope > 0:
+            atm_iv = base_iv * (0.85 + 0.30 * min(t_cal / 0.25, 1.0))
+        elif term_slope < 0:
+            atm_iv = base_iv * (1.30 - 0.35 * min(t_cal / 0.25, 1.0))
         else:
-            # Normal contango: modest upward-sloping term structure
-            iv = base_iv * (0.88 + 0.24 * (1.0 - math.exp(-1.3 * t_norm)))
-            source = "SYNTHETIC_CONTANGO"
-        exp_specs.append((float(d), round(iv, 5)))
+            atm_iv = base_iv
 
-    return build_custom_synthetic_chain(
+        sigma_move = spot * atm_iv * math.sqrt(t_tr)
+        k_lo = max(step, math.floor((spot - 2.6 * sigma_move) / step) * step)
+        k_hi = math.ceil((spot + 2.6 * sigma_move) / step) * step
+        strikes = np.arange(k_lo, k_hi + 0.5 * step, step)
+
+        contracts: List[dict] = []
+        for k_val in strikes:
+            k_f = float(k_val)
+            m = math.log(k_f / fwd)
+            iv_k = max(0.05, atm_iv - 0.14 * m + 0.18 * m * m)
+            for opt_type in ("C", "P"):
+                mid_p = core_bridge.black76_batch(
+                    [fwd], [k_f], [t_tr], [t_cal], rate, [iv_k], [spot], [opt_type == "C"]
+                )[0][0]
+                mid_f = float(mid_p)
+                if mid_f < 0.05:
+                    continue
+                hs = max(0.05, min(0.03 * mid_f, 0.25 + 0.0002 * spot))
+                bid = max(0.05, round(mid_f - hs, 2))
+                ask = round(mid_f + hs, 2)
+                if ask <= bid:
+                    ask = round(bid + 0.05, 2)
+                contracts.append({
+                    "symbol": f"{root}{exp_d.strftime('%y%m%d')}{opt_type}{int(round(k_f * 1000)):08d}",
+                    "streamer_symbol": f".{root}{exp_d.strftime('%y%m%d')}{opt_type}{int(k_f)}",
+                    "expiration": exp_d.isoformat(),
+                    "strike": k_f,
+                    "option_type": opt_type,
+                    "bid": bid,
+                    "ask": ask,
+                    "open_interest": int(rng.integers(50, 2500)),
+                    "volume": int(rng.integers(10, 800)),
+                })
+
+        raw_exps.append({
+            "expiration": exp_d.isoformat(),
+            "root": root,
+            "settlement_type": stype,
+            "t_tr": t_tr,
+            "t_cal": t_cal,
+            "contracts": contracts,
+        })
+
+    # Synthetic 45-day daily closes matching ~0.82 * base_iv
+    daily_sigma = (base_iv * 0.82) / math.sqrt(clock.TRADING_DAYS_PER_YEAR)
+    rets = rng.normal(0.0, daily_sigma, size=45)
+    closes = [spot * math.exp(-float(np.sum(rets)))]
+    for r_i in rets:
+        closes.append(closes[-1] * math.exp(float(r_i)))
+
+    # Pre-build vol_stats after calibration; pass empty then update
+    snap = build_chain_snapshot(
         symbol=sym,
-        spot=spot,
-        exp_specs=exp_specs,
-        r=r,
-        div_yield=div_y,
-        skew_slope=-0.38 if sym in INDEX_SYMBOLS or sym in {"SPY", "QQQ", "IWM"} else -0.22,
-        skew_curve=0.40,
-        spread_bps=0.007 if sym in {"SPX", "SPY", "QQQ", "XSP"} else 0.012,
-        source=source,
-        strike_step=step,
+        source=src_label,
+        raw_spot=spot,
+        raw_expirations=raw_exps,
+        rate=rate,
+        rate_source="synthetic_default",
+        as_of_et=as_of_et,
+        market_open=market_open,
+        vol_stats={},
+        coverage_pct=100.0,
     )
+    snap["vol_stats"] = volstats.build_vol_stats(closes, snap["expirations"], source="synthetic")
+    snap["snapshot_id"] = _canonical_snapshot_id({
+        "symbol": snap["symbol"],
+        "source": snap["source"],
+        "as_of": snap["as_of"],
+        "spot": snap["spot"],
+        "expirations": [
+            {
+                "expiration": e["expiration"],
+                "contracts": [
+                    (c["strike"], c["option_type"], c["bid"], c["ask"])
+                    for c in e["contracts"]
+                ],
+            }
+            for e in snap["expirations"]
+        ],
+    })
+    put_cached_snapshot(snap)
+    return snap
+
+
+async def collect_dxlink_quotes(
+    streamer: Any,
+    streamer_symbols: Sequence[str],
+    hard_timeout_s: float = STREAM_HARD_TIMEOUT_S,
+    idle_done_s: float = STREAM_IDLE_DONE_S,
+) -> Tuple[Dict[str, Tuple[float, float]], float]:
+    """Subscribe in 500-symbol chunks; enforce 90% minimum coverage gate."""
+    from tastytrade.dxfeed import Quote
+
+    expected = len(streamer_symbols)
+    if expected == 0:
+        return {}, 0.0
+
+    quotes: Dict[str, Tuple[float, float]] = {}
+    target_set = set(streamer_symbols)
+
+    async def _subscribe_and_collect(syms: Sequence[str], deadline: float) -> None:
+        for i in range(0, len(syms), STREAM_CHUNK_SIZE):
+            chunk = list(syms[i : i + STREAM_CHUNK_SIZE])
+            await streamer.subscribe(Quote, chunk)
+
+        last_rx = time.monotonic()
+        async for q in streamer.listen(Quote):
+            sym = getattr(q, "event_symbol", None)
+            if sym in target_set:
+                bid = float(getattr(q, "bid_price", 0.0) or 0.0)
+                ask = float(getattr(q, "ask_price", 0.0) or 0.0)
+                if math.isfinite(bid) and math.isfinite(ask) and ask > 0.0:
+                    quotes[sym] = (bid, ask)
+                    last_rx = time.monotonic()
+            cov = 100.0 * len(quotes) / expected
+            now = time.monotonic()
+            if len(quotes) >= expected:
+                break
+            if cov >= 98.0 and (now - last_rx) >= idle_done_s:
+                break
+            if now >= deadline:
+                break
+
+    deadline1 = time.monotonic() + hard_timeout_s
+    await _subscribe_and_collect(streamer_symbols, deadline1)
+
+    missing = [s for s in streamer_symbols if s not in quotes]
+    if missing and len(quotes) / expected < 0.98:
+        deadline2 = time.monotonic() + min(8.0, hard_timeout_s * 0.35)
+        await _subscribe_and_collect(missing, deadline2)
+
+    coverage_pct = 100.0 * len(quotes) / expected
+    if coverage_pct < MIN_COVERAGE_PCT:
+        raise SnapshotIncomplete(coverage_pct, len(quotes), expected)
+
+    return quotes, coverage_pct
 
 
 async def fetch_live_tastytrade_chain(
     symbol: str,
-    min_dte: int = 7,
-    max_dte: int = 45,
+    min_dte: int = DTE_MIN,
+    max_dte: int = DTE_MAX,
     client_secret: Optional[str] = None,
     refresh_token: Optional[str] = None,
-    r: float = DEFAULT_RISK_FREE_RATE,
-    stream_timeout_sec: float = 3.5,
+    rate: float = DEFAULT_RISK_FREE_RATE,
 ) -> dict:
-    """Fetch live option chain from Tastytrade OAuth2 + DXLinkStreamer (Quote, Greeks, Summary).
-
-    Reads credentials from args or TT_CLIENT_SECRET / TT_REFRESH_TOKEN env vars (never writes to disk).
-    """
+    """Fetch full-matrix live option chain + daily candles via Tastytrade DXLink."""
     from tastytrade import DXLinkStreamer, Session
-    from tastytrade.dxfeed import Greeks, Quote, Summary
+    from tastytrade.dxfeed import Candle, Quote
     from tastytrade.instruments import get_option_chain
-    from tastytrade.market_data import get_market_data
-    from tastytrade.order import InstrumentType
 
-    secret = (client_secret or os.environ.get("TT_CLIENT_SECRET", "")).strip()
-    token = (refresh_token or os.environ.get("TT_REFRESH_TOKEN", "")).strip()
-    if not secret or not token:
-        raise ValueError(
-            "Missing Tastytrade OAuth credentials. Set TT_CLIENT_SECRET & TT_REFRESH_TOKEN env vars "
-            "or enter session-only credentials in the Live Tastytrade panel."
-        )
+    c_secret = client_secret or os.environ.get("TT_CLIENT_SECRET", "")
+    r_token = refresh_token or os.environ.get("TT_REFRESH_TOKEN", "")
+    if not c_secret or not r_token:
+        raise ValueError("Missing Tastytrade credentials (TT_CLIENT_SECRET / TT_REFRESH_TOKEN)")
 
     sym = symbol.upper().strip()
-    ref_et, market_open, clock_label = get_market_clock()
-    session = Session(provider_secret=secret, refresh_token=token)
+    as_of_et, market_open = clock.anchor_market_clock()
+    sess = Session(c_secret, r_token)
+    chain_map = await asyncio.to_thread(get_option_chain, sess, sym)
 
-    # 1. Fetch live underlying spot
-    inst_type = InstrumentType.INDEX if sym in INDEX_SYMBOLS else InstrumentType.EQUITY
-    raw_spot = 0.0
-    try:
-        md = await get_market_data(session, sym, inst_type)
-        for field in ("mark", "last", "mid", "close", "prev_close"):
-            val = getattr(md, field, None)
-            if val is not None and float(val) > 0:
-                raw_spot = float(val)
-                break
-    except Exception:
+    # Filter expirations in [min_dte, max_dte] calendar days
+    d0 = as_of_et.date()
+    eligible: List[Tuple[date, list]] = []
+    for exp_d, opts in sorted(chain_map.items()):
+        cal_dte = (exp_d - d0).days
+        if max(DTE_MIN, min_dte) <= cal_dte <= min(DTE_MAX, max_dte):
+            eligible.append((exp_d, list(opts)))
+
+    if not eligible:
+        raise ValueError(f"No expirations found in [{min_dte}, {max_dte}] DTE for {sym}")
+
+    async with DXLinkStreamer(sess) as streamer:
+        # 1. Spot quote
+        await streamer.subscribe(Quote, [sym])
         raw_spot = 0.0
-
-    # 2. Fetch full option chain metadata
-    chain_map = await get_option_chain(session, sym)
-    if not chain_map:
-        raise ValueError(f"Tastytrade returned empty option chain for {sym}")
-
-    # Filter expirations within [min_dte, max_dte]
-    exp_candidates: List[Tuple[date, float, list]] = []
-    for exp_date, opts in sorted(chain_map.items()):
-        dte = compute_dte(exp_date, ref_et)
-        if min_dte - 0.5 <= dte <= max_dte + 0.5:
-            exp_candidates.append((exp_date, dte, opts))
-
-    if not exp_candidates:
-        raise ValueError(f"No expirations found for {sym} in {min_dte}..{max_dte} DTE")
-
-    # If daily expirations create > 12 slices (e.g. SPX), keep Fridays + evenly spaced slices (<= 10)
-    if len(exp_candidates) > 10:
-        fridays = [x for x in exp_candidates if x[0].weekday() == 4]
-        picked = list(fridays)
-        if exp_candidates[0] not in picked:
-            picked.insert(0, exp_candidates[0])
-        if exp_candidates[-1] not in picked:
-            picked.append(exp_candidates[-1])
-        picked.sort(key=lambda x: x[0])
-        if len(picked) > 10:
-            idxs = [round(i * (len(picked) - 1) / 9) for i in range(10)]
-            picked = [picked[i] for i in sorted(set(idxs))]
-        exp_candidates = picked
-
-    # Fallback spot estimate from median strike if market_data failed
-    if raw_spot <= 0.0:
-        all_k = sorted(float(o.strike_price) for o in exp_candidates[0][2])
-        raw_spot = all_k[len(all_k) // 2]
-
-    # 3. Apply Mandatory Feed Fix #1 (No ±2% Strike Wall) per expiration
-    selected_opts: List[Tuple[date, float, object]] = []
-    streamer_symbols: List[str] = []
-    for exp_date, dte, opts in exp_candidates:
-        avail_strikes = [float(o.strike_price) for o in opts if getattr(o, "active", True)]
-        chosen_strikes = set(filter_and_stride_strikes(avail_strikes, raw_spot, dte, target_outer_per_side=12))
-        for o in opts:
-            if not getattr(o, "active", True):
-                continue
-            if float(o.strike_price) in chosen_strikes and o.streamer_symbol:
-                selected_opts.append((exp_date, dte, o))
-                streamer_symbols.append(o.streamer_symbol)
-
-    if not streamer_symbols:
-        raise ValueError(f"No active streamer contracts selected for {sym}")
-
-    # 4. Stream Quote, Greeks, Summary via DXLinkStreamer
-    quotes: Dict[str, Quote] = {}
-    greeks_map: Dict[str, Greeks] = {}
-    summaries: Dict[str, Summary] = {}
-
-    async with DXLinkStreamer(session) as streamer:
-        await streamer.subscribe(Quote, streamer_symbols)
-        await streamer.subscribe(Greeks, streamer_symbols)
-        await streamer.subscribe(Summary, streamer_symbols)
-
-        async def _collect(event_cls, store: dict):
-            async for ev in streamer.listen(event_cls):
-                store[ev.event_symbol] = ev
-                if event_cls is Quote and len(quotes) >= int(0.92 * len(streamer_symbols)):
+        t_spot_end = time.monotonic() + 5.0
+        async for q in streamer.listen(Quote):
+            if getattr(q, "event_symbol", "") == sym:
+                b = float(getattr(q, "bid_price", 0.0) or 0.0)
+                a = float(getattr(q, "ask_price", 0.0) or 0.0)
+                if b > 0.0 and a >= b:
+                    raw_spot = 0.5 * (b + a)
                     break
+            if time.monotonic() > t_spot_end:
+                break
+        if raw_spot <= 0.0:
+            raise ValueError(f"Could not obtain live spot quote for {sym}")
 
-        tasks = [
-            asyncio.create_task(_collect(Quote, quotes)),
-            asyncio.create_task(_collect(Greeks, greeks_map)),
-            asyncio.create_task(_collect(Summary, summaries)),
-        ]
+        # 2. First-pass strike filter using approximate delta [0.05, 0.85]
+        streamer_syms: List[str] = []
+        meta_by_sym: Dict[str, dict] = {}
+        for exp_d, opts in eligible:
+            for opt in opts:
+                k_f = float(opt.strike_price)
+                is_call = str(opt.option_type).upper().startswith("C")
+                root = getattr(opt, "root_symbol", sym) or sym
+                stype = getattr(opt, "settlement_type", None)
+                exp_ts = clock.expiry_timestamp_et(exp_d, root, stype)
+                t_tr = clock.tau_trading(as_of_et, exp_ts)
+                t_cal = clock.tau_calendar(as_of_et, exp_ts)
+                if t_tr <= 1e-4:
+                    continue
+                # Rough first-pass delta screen at 22% vol to avoid subscribing deep-garbage strikes
+                approx_df = core_bridge.black76_batch(
+                    [raw_spot * math.exp(rate * t_cal)],
+                    [k_f],
+                    [t_tr],
+                    [t_cal],
+                    rate,
+                    [0.22],
+                    [raw_spot],
+                    [is_call],
+                )[1][0]
+                if 0.02 <= abs(float(approx_df)) <= 0.92:
+                    ssym = opt.streamer_symbol
+                    streamer_syms.append(ssym)
+                    meta_by_sym[ssym] = {
+                        "symbol": opt.symbol,
+                        "streamer_symbol": ssym,
+                        "expiration": exp_d.isoformat(),
+                        "root": root,
+                        "settlement_type": stype,
+                        "t_tr": t_tr,
+                        "t_cal": t_cal,
+                        "strike": k_f,
+                        "option_type": "C" if is_call else "P",
+                        "open_interest": getattr(opt, "open_interest", None),
+                    }
+
+        quotes, coverage_pct = await collect_dxlink_quotes(streamer, streamer_syms)
+
+        # 3. Daily candles for VolStats in same session
+        dxlink_closes: List[Tuple[str, float]] = []
         try:
-            await asyncio.wait(tasks, timeout=stream_timeout_sec, return_when=asyncio.ALL_COMPLETED)
-        finally:
-            for t in tasks:
-                if not t.done():
-                    t.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
+            candle_sym = f"{sym}{{=d}}"
+            from_time = as_of_et - timedelta(days=70)
+            await streamer.subscribe_candle([candle_sym], "1d", from_time)
+            t_c_end = time.monotonic() + 3.0
+            seen_dates: Dict[str, float] = {}
+            async for cd in streamer.listen(Candle):
+                if getattr(cd, "event_symbol", "") == candle_sym:
+                    c_px = float(getattr(cd, "close", 0.0) or 0.0)
+                    c_ts = getattr(cd, "time", None)
+                    if c_px > 0.0 and c_ts is not None:
+                        d_iso = datetime.fromtimestamp(c_ts / 1000.0, tz=clock.ET).date().isoformat()
+                        seen_dates[d_iso] = c_px
+                if time.monotonic() > t_c_end:
+                    break
+            dxlink_closes = sorted(seen_dates.items())
+        except Exception:
+            dxlink_closes = []
 
-    # 5. Assemble raw expiration slices
     by_exp: Dict[str, dict] = {}
-    for exp_date, dte, o in selected_opts:
-        ss = o.streamer_symbol
-        q = quotes.get(ss)
-        if q is None or q.bid_price is None or q.ask_price is None:
-            continue
-        bid = float(q.bid_price)
-        ask = float(q.ask_price)
-        if math.isnan(bid) or math.isnan(ask) or ask <= 0.0 or bid < 0.0 or bid > ask:
-            continue
-        g = greeks_map.get(ss)
-        s_ev = summaries.get(ss)
-        opt_type = "C" if str(o.option_type).upper().endswith("C") or str(o.option_type).upper() == "CALL" else "P"
-        exp_key = exp_date.isoformat()
-        if exp_key not in by_exp:
-            by_exp[exp_key] = {"expiration": exp_key, "dte": dte, "contracts": []}
-        by_exp[exp_key]["contracts"].append({
-            "symbol": o.symbol,
-            "streamer_symbol": ss,
-            "expiration": exp_key,
-            "dte": dte,
-            "strike": float(o.strike_price),
-            "option_type": opt_type,
+    for ssym, (bid, ask) in quotes.items():
+        m = meta_by_sym[ssym]
+        exp_iso = m["expiration"]
+        if exp_iso not in by_exp:
+            by_exp[exp_iso] = {
+                "expiration": exp_iso,
+                "root": m["root"],
+                "settlement_type": m["settlement_type"],
+                "t_tr": m["t_tr"],
+                "t_cal": m["t_cal"],
+                "contracts": [],
+            }
+        by_exp[exp_iso]["contracts"].append({
+            "symbol": m["symbol"],
+            "streamer_symbol": ssym,
+            "expiration": exp_iso,
+            "strike": m["strike"],
+            "option_type": m["option_type"],
             "bid": bid,
             "ask": ask,
-            "mid": 0.5 * (bid + ask),
-            "iv": float(g.volatility) if (g and g.volatility and not math.isnan(float(g.volatility))) else 0.20,
-            "open_interest": int(s_ev.open_interest) if (s_ev and s_ev.open_interest is not None) else 0,
-            "volume": int(s_ev.prev_day_volume) if (s_ev and s_ev.prev_day_volume is not None) else 0,
-            "multiplier": int(getattr(o, "shares_per_contract", 100) or 100),
+            "open_interest": m["open_interest"],
         })
 
-    return _calibrate_chain_snapshot(
+    snap = build_chain_snapshot(
         symbol=sym,
         source="LIVE",
         raw_spot=raw_spot,
         raw_expirations=list(by_exp.values()),
-        r=r,
-        ref_et=ref_et,
+        rate=rate,
+        rate_source="default_treasury",
+        as_of_et=as_of_et,
         market_open=market_open,
-        clock_label=clock_label,
+        vol_stats={},
+        coverage_pct=coverage_pct,
     )
+    snap["vol_stats"] = await volstats.compute_vol_stats(
+        sym, snap["expirations"], as_of_et, dxlink_closes=dxlink_closes, market_open=market_open
+    )
+    put_cached_snapshot(snap)
+    return snap
