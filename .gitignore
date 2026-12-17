@@ -19,3 +19,10 @@ frontend/tsconfig.tsbuildinfo
 # OS / Editor
 .DS_Store
 *.log
+
+# Rust
+rust_core/target/
+
+# Playwright
+frontend/test-results/
+frontend/playwright-report/

@@ -1,39 +1,238 @@
 @import "tailwindcss";
 
-@layer base {
-  :root {
-    color-scheme: dark;
-  }
-  body {
-    font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
-    background-color: #090d14;
-    color: #e2e8f0;
-  }
-  .font-mono,
-  .tabular {
-    font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
-    font-variant-numeric: tabular-nums;
-  }
+/* ============================================================================
+   SPX Architect v5 — Obsidian Liquid Glass × Upgraded Polymarket Design System
+   Self-hosted IBM Plex Sans + IBM Plex Mono (ZERO external CDN links)
+   ============================================================================ */
+
+@import "@fontsource/ibm-plex-sans/400.css";
+@import "@fontsource/ibm-plex-sans/500.css";
+@import "@fontsource/ibm-plex-sans/600.css";
+@import "@fontsource/ibm-plex-mono/400.css";
+@import "@fontsource/ibm-plex-mono/500.css";
+@import "@fontsource/ibm-plex-mono/600.css";
+
+:root {
+  --bg-canvas: #090A0D;
+  --bg-ambient-1: rgba(135, 160, 196, 0.068);
+  --bg-ambient-2: rgba(46, 229, 157, 0.032);
+
+  --glass-bar-bg: rgba(18, 20, 25, 0.72);
+  --glass-panel-bg: rgba(20, 22, 28, 0.58);
+  --glass-card-bg: rgba(28, 31, 39, 0.50);
+  --glass-card-hover-bg: rgba(39, 43, 54, 0.66);
+  --glass-elevated-bg: rgba(27, 30, 38, 0.88);
+
+  --glass-border: rgba(255, 255, 255, 0.085);
+  --glass-border-strong: rgba(255, 255, 255, 0.155);
+  --glass-rim-top: inset 0 1px 0 rgba(255, 255, 255, 0.13);
+  --glass-rim-strong: inset 0 1px 0 rgba(255, 255, 255, 0.21);
+  --glass-shadow-bar: 0 10px 32px rgba(0, 0, 0, 0.50);
+  --glass-shadow-popover: 0 18px 48px rgba(0, 0, 0, 0.64);
+
+  --text-primary: #F2F4F8;
+  --text-secondary: #A1A9B8;
+  --text-muted: #6E7687;
+
+  --profit: #2EE59D;
+  --profit-soft: rgba(46, 229, 157, 0.13);
+  --profit-border: rgba(46, 229, 157, 0.28);
+
+  --loss: #FF5D6C;
+  --loss-soft: rgba(255, 93, 108, 0.13);
+  --loss-border: rgba(255, 93, 108, 0.28);
+
+  --amber: #F2B84B;
+  --amber-soft: rgba(242, 184, 75, 0.14);
+  --amber-border: rgba(242, 184, 75, 0.30);
+
+  --ice: #60B4FF;
+  --ice-soft: rgba(96, 180, 255, 0.14);
+  --ice-border: rgba(96, 180, 255, 0.34);
+
+  --radius-shell: 16px;
+  --radius-card: 12px;
+  --radius-pill: 999px;
+  --ease-spring: cubic-bezier(0.22, 1, 0.36, 1);
+  --dur-fast: 120ms;
+  --dur-med: 220ms;
+
+  --font-sans: "IBM Plex Sans", -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, monospace;
 }
 
-/* Crisp dark terminal scrollbars */
-::-webkit-scrollbar {
-  width: 6px;
-  height: 6px;
-}
-::-webkit-scrollbar-track {
-  background: #0b1019;
-}
-::-webkit-scrollbar-thumb {
-  background: #1e293b;
-  border-radius: 3px;
-}
-::-webkit-scrollbar-thumb:hover {
-  background: #334155;
+* { box-sizing: border-box; }
+
+html, body, #root {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+  background-color: var(--bg-canvas);
+  background-image:
+    radial-gradient(ellipse 75% 45% at 52% -8%, var(--bg-ambient-1), transparent 62%),
+    radial-gradient(ellipse 40% 35% at 88% 100%, var(--bg-ambient-2), transparent 65%);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 13px;
+  line-height: 1.4;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
 }
 
-/* Sleek range inputs */
-input[type="range"] {
-  accent-color: #22d3ee;
+.num {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums slashed-zero;
+  letter-spacing: -0.015em;
+}
+
+.glass-bar {
+  background: var(--glass-bar-bg);
+  backdrop-filter: blur(28px) saturate(175%);
+  -webkit-backdrop-filter: blur(28px) saturate(175%);
+  border: 1px solid var(--glass-border);
+  box-shadow: var(--glass-rim-top), var(--glass-shadow-bar);
+  border-radius: var(--radius-shell);
+}
+
+.glass-panel {
+  background: var(--glass-panel-bg);
+  backdrop-filter: blur(20px) saturate(155%);
+  -webkit-backdrop-filter: blur(20px) saturate(155%);
+  border: 1px solid var(--glass-border);
+  box-shadow: var(--glass-rim-top);
+  border-radius: var(--radius-shell);
+}
+
+.glass-elevated {
+  background: var(--glass-elevated-bg);
+  backdrop-filter: blur(26px) saturate(185%);
+  -webkit-backdrop-filter: blur(26px) saturate(185%);
+  border: 1px solid var(--glass-border-strong);
+  box-shadow: var(--glass-rim-strong), var(--glass-shadow-popover);
+  border-radius: 12px;
+}
+
+.glass-card {
+  position: relative;
+  overflow: hidden;
+  background: var(--glass-card-bg);
+  border: 1px solid rgba(255, 255, 255, 0.068);
+  border-radius: var(--radius-card);
+  transition: background var(--dur-fast) ease, border-color var(--dur-fast) ease, transform var(--dur-fast) var(--ease-spring);
+}
+
+.glass-card::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  opacity: 0;
+  background: radial-gradient(180px circle at var(--mx, 50%) var(--my, 50%), rgba(255, 255, 255, 0.078), transparent 65%);
+  transition: opacity 180ms ease;
+}
+
+.glass-card:hover {
+  background: var(--glass-card-hover-bg);
+  border-color: rgba(255, 255, 255, 0.135);
+}
+
+.glass-card:hover::before { opacity: 1; }
+
+.glass-card[data-selected="true"] {
+  background: rgba(42, 48, 62, 0.74);
+  border-color: var(--ice-border);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.16), 0 0 0 1px rgba(96, 180, 255, 0.18);
+}
+
+.glass-segmented {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  padding: 3px;
+  border-radius: var(--radius-pill);
+  background: rgba(255, 255, 255, 0.045);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.glass-segmented-thumb {
+  position: absolute;
+  top: 3px;
+  bottom: 3px;
+  border-radius: var(--radius-pill);
+  background: rgba(255, 255, 255, 0.12);
+  border: 1px solid rgba(255, 255, 255, 0.15);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.18);
+  transition: transform var(--dur-med) var(--ease-spring), width var(--dur-med) var(--ease-spring);
+  pointer-events: none;
+}
+
+.glass-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 12px;
+  border-radius: var(--radius-pill);
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.10);
+  color: var(--text-primary);
+  font-weight: 500;
+  font-size: 12.5px;
   cursor: pointer;
+  transition: background var(--dur-fast) ease, border-color var(--dur-fast) ease, transform 90ms var(--ease-spring);
+}
+
+.glass-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.115);
+  border-color: rgba(255, 255, 255, 0.18);
+}
+
+.glass-btn:active:not(:disabled) { transform: scale(0.975); }
+.glass-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+
+.glass-btn-primary {
+  background: linear-gradient(180deg, rgba(46, 229, 157, 0.25), rgba(46, 229, 157, 0.14));
+  border: 1px solid var(--profit-border);
+  color: #DDFDF0;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.22);
+}
+
+.glass-btn-primary:hover:not(:disabled) {
+  background: linear-gradient(180deg, rgba(46, 229, 157, 0.34), rgba(46, 229, 157, 0.20));
+  border-color: rgba(46, 229, 157, 0.50);
+}
+
+:focus-visible { outline: 2px solid var(--ice); outline-offset: 2px; }
+
+@keyframes cardEnter {
+  from { opacity: 0; transform: translateY(6px) scale(0.99); }
+  to   { opacity: 1; transform: translateY(0) scale(1); }
+}
+.animate-card-enter { animation: cardEnter 140ms var(--ease-spring) both; }
+
+@keyframes progressShimmer {
+  0%   { transform: translateX(-100%); }
+  100% { transform: translateX(250%); }
+}
+.progress-shimmer::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  width: 40%;
+  background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.48), transparent);
+  animation: progressShimmer 1.6s linear infinite;
+}
+
+::-webkit-scrollbar { width: 6px; height: 6px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, 0.12); border-radius: 999px; }
+::-webkit-scrollbar-thumb:hover { background: rgba(255, 255, 255, 0.22); }
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
 }

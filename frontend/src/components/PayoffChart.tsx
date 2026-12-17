@@ -1,962 +1,1108 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Pause, Play, RotateCcw } from 'lucide-react';
 import {
-  ChainSnapshot,
-  EvalPoint,
-  Leg,
-  StructureMetrics,
-  evaluatePnlOnly,
-  evaluatePoint,
-  getFrontSliceInfo,
+  TRADING_DAYS_PER_YEAR,
+  evaluatePositionAtPoint,
+  type EvalLeg,
+  type PricingMode,
+  type SigmaBandMode,
 } from '../math/black76';
+import {
+  applyCursorCenteredZoom,
+  fmtSigned,
+  priceToX,
+  stepHudPosition,
+  updateHudDomDirect,
+  xToPrice,
+  yValToPx,
+  type HudDomRefs,
+  type ViewportTransform,
+} from '../math/payoffHud';
+import type { PayoffMetricKey } from '../types/terminal';
 
-export type ChartMetric = 'pnl' | 'pnlPct' | 'delta' | 'gamma' | 'theta' | 'vega' | 'volga';
-
-interface PayoffChartProps {
-  chain: ChainSnapshot;
-  legs: Leg[];
-  metrics: StructureMetrics;
-  daysForward: number;
-  beta: number;
-  globalIvOffset: number;
-  optionstratMode: boolean;
-  onToggleOptionstrat: (val: boolean) => void;
-}
-
-const METRIC_TABS: { key: ChartMetric; label: string; unit: string }[] = [
-  { key: 'pnl', label: 'P&L ($)', unit: '$' },
-  { key: 'pnlPct', label: 'P&L (%)', unit: '%' },
-  { key: 'delta', label: 'Delta', unit: 'Δ' },
-  { key: 'gamma', label: 'Gamma', unit: 'Γ' },
-  { key: 'theta', label: 'Theta', unit: '$/d' },
-  { key: 'vega', label: 'Vega', unit: '$/1%' },
-  { key: 'volga', label: 'Volga', unit: 'Vlg' },
-];
-
-function getMetricValue(pt: EvalPoint, metric: ChartMetric): number {
-  switch (metric) {
-    case 'pnl':
-      return pt.pnl;
-    case 'pnlPct':
-      return pt.pnlPct;
-    case 'delta':
-      return pt.delta;
-    case 'gamma':
-      return pt.gamma;
-    case 'theta':
-      return pt.theta;
-    case 'vega':
-      return pt.vega;
-    case 'volga':
-      return pt.volga;
+declare global {
+  interface Window {
+    __PAYOFF_COMMITS__?: number;
   }
 }
 
-function fmtVal(v: number, metric: ChartMetric): string {
-  const sign = v > 0 ? '+' : '';
-  if (metric === 'pnl') return `${sign}$${Math.round(v).toLocaleString()}`;
-  if (metric === 'pnlPct') return `${sign}${v.toFixed(1)}%`;
-  if (metric === 'gamma') return `${sign}${v.toFixed(3)}`;
-  return `${sign}${v.toFixed(1)}`;
+interface PayoffChartProps {
+  legs: EvalLeg[];
+  ghostLegs?: EvalLeg[] | null;
+  spot: number;
+  rate: number;
+  expTTr: number[];
+  expAtmIv: number[];
+  bpr: number;
+  bestHoldDays: number;
+  maxHoldDays: number;
+  holdDays: number;
+  onChangeHoldDays: (days: number) => void;
+  pricingMode: PricingMode;
+  metric: PayoffMetricKey;
+  viewMode: 'curve' | 'heatmap';
+  globalIvOffset: number;
+  onChangeGlobalIvOffset: (val: number) => void;
+  betaS: number;
+  onChangeBetaS: (val: number) => void;
+  sigmaMode: SigmaBandMode;
+  onChangeSigmaMode: (m: SigmaBandMode) => void;
+  plateauSd?: { down: number; up: number } | null;
 }
 
-function fmtDaysOffset(days: number): string {
-  if (days <= 0.0005) return 'Now';
-  const totalMin = Math.round(days * 1440);
-  const d = Math.floor(totalMin / 1440);
-  const h = Math.floor((totalMin % 1440) / 60);
-  const m = totalMin % 60;
-  if (d === 0) return `+${h}h${m > 0 ? ` ${m}m` : ''}`;
-  if (h === 0 && m === 0) return `+${d}d`;
-  return `+${d}d ${h}h`;
+const PAD_LEFT = 16;
+const PAD_RIGHT = 68;
+const PAD_TOP = 26;
+const PAD_BOTTOM = 44;
+
+function extractMetric(
+  ev: ReturnType<typeof evaluatePositionAtPoint>,
+  metric: PayoffMetricKey,
+  bpr: number
+): number {
+  switch (metric) {
+    case 'pnl_usd':
+      return ev.pnl_usd;
+    case 'pnl_pct':
+      return (ev.pnl_usd / Math.max(bpr, 1.0)) * 100.0;
+    case 'delta':
+      return ev.delta;
+    case 'gamma':
+      return ev.gamma;
+    case 'theta':
+      return ev.theta_per_td;
+    case 'vega':
+      return ev.vega;
+    case 'volga':
+      return ev.volga;
+    case 'vanna':
+      return ev.vanna;
+  }
 }
 
 export const PayoffChart: React.FC<PayoffChartProps> = ({
-  chain,
   legs,
-  metrics,
-  daysForward,
-  beta,
+  ghostLegs = null,
+  spot,
+  rate,
+  expTTr,
+  expAtmIv,
+  bpr,
+  bestHoldDays,
+  maxHoldDays,
+  holdDays,
+  onChangeHoldDays,
+  pricingMode,
+  metric,
+  viewMode,
   globalIvOffset,
-  optionstratMode,
-  onToggleOptionstrat,
+  onChangeGlobalIvOffset,
+  betaS,
+  onChangeBetaS,
+  sigmaMode,
+  onChangeSigmaMode,
+  plateauSd,
 }) => {
-  const containerRef = useRef<HTMLDivElement>(null);
-  const canvasRef = useRef<HTMLCanvasElement>(null);
-
-  const [metric, setMetric] = useState<ChartMetric>('pnl');
-  const [viewMode, setViewMode] = useState<'curve' | 'heatmap'>('curve');
-  const [showGhost, setShowGhost] = useState<boolean>(true);
-  const [size, setSize] = useState<{ w: number; h: number }>({ w: 900, h: 420 });
-
-  const S0 = chain.effective_spot;
-  const { frontDte, frontAtmIv } = useMemo(() => getFrontSliceInfo(legs, 7, 0.16), [legs]);
-  const sigma1Move = useMemo(
-    () => S0 * frontAtmIv * Math.sqrt(Math.max(metrics.hold_days || frontDte, 1) / 365.0),
-    [S0, frontAtmIv, metrics.hold_days, frontDte]
-  );
-
-  const defaultSpan = useMemo(() => Math.max(S0 * 0.06, 3.2 * sigma1Move), [S0, sigma1Move]);
-  const [xDomain, setXDomain] = useState<[number, number]>(() => [S0 - defaultSpan, S0 + defaultSpan]);
-
-  // Reset xDomain cleanly when ticker or spot shifts meaningfully
-  const prevSpotRef = useRef<number>(S0);
+  // Track React commits inside PayoffChart for perf verification (must stay 0 on pointermove)
   useEffect(() => {
-    if (Math.abs(S0 - prevSpotRef.current) / Math.max(prevSpotRef.current, 1) > 0.03) {
-      prevSpotRef.current = S0;
-      setXDomain([S0 - defaultSpan, S0 + defaultSpan]);
-    }
-  }, [S0, defaultSpan]);
-
-  const resetZoom = useCallback(() => {
-    setXDomain([S0 - defaultSpan, S0 + defaultSpan]);
-  }, [S0, defaultSpan]);
-
-  // Cursor / pan state
-  const [hoverPos, setHoverPos] = useState<{ x: number; y: number } | null>(null);
-  const dragRef = useRef<{ dragging: boolean; startX: number; startDomain: [number, number] }>({
-    dragging: false,
-    startX: 0,
-    startDomain: [0, 0],
+    window.__PAYOFF_COMMITS__ = (window.__PAYOFF_COMMITS__ ?? 0) + 1;
   });
 
-  // ResizeObserver for crisp full-bleed canvas
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const canvasBaseRef = useRef<HTMLCanvasElement | null>(null);
+  const canvasOverlayRef = useRef<HTMLCanvasElement | null>(null);
+
+  const hudRefs = useRef<HudDomRefs>({
+    container: null,
+    priceVal: null,
+    moveVal: null,
+    sigmaVal: null,
+    sigmaTick: null,
+    pnlVal: null,
+    retVal: null,
+  });
+
+  const [size, setSize] = useState<{ w: number; h: number }>({ w: 800, h: 420 });
+  const [isPlaying, setIsPlaying] = useState(false);
+
+  const frontIv = expAtmIv[0] ?? 0.16;
+  const frontT = Math.max(expTTr[0] ?? 14 / TRADING_DAYS_PER_YEAR, 1 / TRADING_DAYS_PER_YEAR);
+  const defaultSpanHalf = Math.max(spot * frontIv * Math.sqrt(frontT) * 3.2, spot * 0.04);
+
+  const [priceRange, setPriceRange] = useState<{ min: number; max: number }>({
+    min: spot - defaultSpanHalf,
+    max: spot + defaultSpanHalf,
+  });
+
+  // Reset zoom when spot or legs identity changes significantly
+  useEffect(() => {
+    const half = Math.max(spot * frontIv * Math.sqrt(frontT) * 3.2, spot * 0.04);
+    setPriceRange({ min: spot - half, max: spot + half });
+  }, [spot, frontIv, frontT]);
+
+  // Play/Pause time animation
+  useEffect(() => {
+    if (!isPlaying) return;
+    let raf = 0;
+    let last = performance.now();
+    const step = (now: number) => {
+      const dt = (now - last) / 1000;
+      last = now;
+      const next = holdDays + dt * Math.max(2, maxHoldDays / 5);
+      if (next >= maxHoldDays) {
+        onChangeHoldDays(maxHoldDays);
+        setIsPlaying(false);
+        return;
+      }
+      onChangeHoldDays(next);
+      raf = requestAnimationFrame(step);
+    };
+    raf = requestAnimationFrame(step);
+    return () => cancelAnimationFrame(raf);
+  }, [holdDays, isPlaying, maxHoldDays, onChangeHoldDays]);
+
+  // ResizeObserver
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
     const ro = new ResizeObserver((entries) => {
       for (const entry of entries) {
-        const { width, height } = entry.contentRect;
-        if (width > 100 && height > 100) {
-          setSize({ w: Math.floor(width), h: Math.floor(height) });
-        }
+        const w = Math.max(200, Math.floor(entry.contentRect.width));
+        const h = Math.max(180, Math.floor(entry.contentRect.height));
+        setSize({ w, h });
       }
     });
     ro.observe(el);
     return () => ro.disconnect();
   }, []);
 
-  const activeLegs = useMemo(() => legs.filter((l) => l.enabled && l.qty !== 0), [legs]);
+  const sigmaHorizon = useMemo(() => {
+    const tDays =
+      sigmaMode === 'remaining'
+        ? Math.max(0.25, maxHoldDays - holdDays)
+        : Math.max(0.25, holdDays);
+    return spot * frontIv * Math.sqrt(tDays / TRADING_DAYS_PER_YEAR);
+  }, [frontIv, holdDays, maxHoldDays, sigmaMode, spot]);
 
-  // Compute curve series at 60 FPS (<1.5ms for 240 points)
-  const curveData = useMemo(() => {
-    const [xMin, xMax] = xDomain;
-    const N = 220;
-    const spots = new Array<number>(N);
-    const selPts = new Array<EvalPoint>(N);
-    const t0Pts = new Array<EvalPoint>(N);
-    const expPts = new Array<EvalPoint>(N);
-    const ghostVals = new Array<number>(N);
-
-    const baseParams = {
-      S0,
-      r: chain.risk_free_rate,
-      carryRate: chain.carry_rate,
-      frontDte,
-      frontAtmIv,
-      beta: optionstratMode ? 0 : beta,
+  const evalArgs = useMemo(
+    () => ({
+      legs,
+      ghostLegs,
+      spot,
+      rate,
+      expTTr,
+      expAtmIv,
+      bpr,
+      holdDays,
+      maxHoldDays,
+      pricingMode,
+      betaS,
       globalIvOffset,
-      optionstratMode,
-      capital: metrics.capital,
-    };
+      metric,
+    }),
+    [
+      betaS,
+      bpr,
+      expAtmIv,
+      expTTr,
+      ghostLegs,
+      globalIvOffset,
+      holdDays,
+      legs,
+      maxHoldDays,
+      metric,
+      pricingMode,
+      rate,
+      spot,
+    ]
+  );
 
-    for (let i = 0; i < N; i++) {
-      const s = xMin + ((xMax - xMin) * i) / (N - 1);
-      spots[i] = s;
-      selPts[i] = evaluatePoint(activeLegs, s, { ...baseParams, daysForward });
-      t0Pts[i] = evaluatePoint(activeLegs, s, { ...baseParams, daysForward: 0 });
-      expPts[i] = evaluatePoint(activeLegs, s, { ...baseParams, daysForward: frontDte });
-      if (!optionstratMode && showGhost) {
-        const gPt = evaluatePoint(activeLegs, s, {
-          ...baseParams,
-          daysForward,
-          beta: 0,
-          optionstratMode: true,
-        });
-        ghostVals[i] = getMetricValue(gPt, metric);
-      } else {
-        ghostVals[i] = 0;
-      }
-    }
+  // Sample curve + compute Y bounds
+  const sampled = useMemo(() => {
+    const nPts = 220;
+    const prices: number[] = [];
+    const vals: number[] = [];
+    const t0Vals: number[] = [];
+    const e1Vals: number[] = [];
+    const ghostVals: number[] = [];
 
-    // Dynamic breakevens along selected curve (when metric is P&L)
-    const breakevens: number[] = [];
-    if (metric === 'pnl' || metric === 'pnlPct') {
-      for (let i = 0; i < N - 1; i++) {
-        const v0 = selPts[i].pnl;
-        const v1 = selPts[i + 1].pnl;
-        if ((v0 <= 0 && v1 > 0) || (v0 >= 0 && v1 < 0)) {
-          const frac = Math.abs(v0 - v1) > 1e-9 ? -v0 / (v1 - v0) : 0.5;
-          breakevens.push(spots[i] + frac * (spots[i + 1] - spots[i]));
-        }
-      }
-    }
+    let minY = Infinity;
+    let maxY = -Infinity;
 
-    return { spots, selPts, t0Pts, expPts, ghostVals, breakevens };
-  }, [
-    xDomain,
-    S0,
-    chain.risk_free_rate,
-    chain.carry_rate,
-    frontDte,
-    frontAtmIv,
-    daysForward,
-    beta,
-    globalIvOffset,
-    optionstratMode,
-    metrics.capital,
-    activeLegs,
-    showGhost,
-    metric,
-  ]);
+    for (let i = 0; i < nPts; i++) {
+      const p =
+        priceRange.min +
+        ((priceRange.max - priceRange.min) * i) / (nPts - 1);
+      prices.push(p);
 
-  // Compute Date x Price Heatmap matrix when in heatmap mode
-  const heatmapData = useMemo(() => {
-    if (viewMode !== 'heatmap') return null;
-    const cols = 20;
-    const rows = 26;
-    const [xMin, xMax] = xDomain;
-    const daysArr = new Array<number>(cols);
-    const pricesArr = new Array<number>(rows);
-    const grid: number[][] = [];
-    let maxAbs = 100;
+      const evH = evaluatePositionAtPoint(
+        legs,
+        p,
+        spot,
+        holdDays,
+        rate,
+        expTTr,
+        expAtmIv,
+        pricingMode,
+        betaS,
+        0.5,
+        globalIvOffset
+      );
+      const vH = extractMetric(evH, metric, bpr);
+      vals.push(vH);
+      if (vH < minY) minY = vH;
+      if (vH > maxY) maxY = vH;
 
-    for (let c = 0; c < cols; c++) {
-      daysArr[c] = (frontDte * c) / (cols - 1);
-    }
-    for (let rIdx = 0; rIdx < rows; rIdx++) {
-      // Top row = highest price, bottom row = lowest price
-      pricesArr[rIdx] = xMax - ((xMax - xMin) * rIdx) / (rows - 1);
-    }
-    for (let rIdx = 0; rIdx < rows; rIdx++) {
-      const rowVals = new Array<number>(cols);
-      const s = pricesArr[rIdx];
-      for (let c = 0; c < cols; c++) {
-        const d = daysArr[c];
-        const pnl = evaluatePnlOnly(
-          activeLegs,
-          s,
-          S0,
-          chain.risk_free_rate,
-          chain.carry_rate,
-          frontDte,
-          frontAtmIv,
-          d,
-          optionstratMode ? 0 : beta,
-          globalIvOffset,
-          optionstratMode
+      const ev0 = evaluatePositionAtPoint(
+        legs,
+        p,
+        spot,
+        0,
+        rate,
+        expTTr,
+        expAtmIv,
+        pricingMode,
+        betaS,
+        0.5,
+        globalIvOffset
+      );
+      const v0 = extractMetric(ev0, metric, bpr);
+      t0Vals.push(v0);
+      if (v0 < minY) minY = v0;
+      if (v0 > maxY) maxY = v0;
+
+      const evE1 = evaluatePositionAtPoint(
+        legs,
+        p,
+        spot,
+        maxHoldDays,
+        rate,
+        expTTr,
+        expAtmIv,
+        pricingMode,
+        betaS,
+        0.5,
+        globalIvOffset
+      );
+      const vE1 = extractMetric(evE1, metric, bpr);
+      e1Vals.push(vE1);
+      if (vE1 < minY) minY = vE1;
+      if (vE1 > maxY) maxY = vE1;
+
+      if (ghostLegs && ghostLegs.length > 0) {
+        const evG = evaluatePositionAtPoint(
+          ghostLegs,
+          p,
+          spot,
+          holdDays,
+          rate,
+          expTTr,
+          expAtmIv,
+          pricingMode,
+          betaS,
+          0.5,
+          globalIvOffset
         );
-        const val = metric === 'pnlPct' && metrics.capital > 0 ? (100 * pnl) / metrics.capital : pnl;
-        rowVals[c] = val;
-        if (Math.abs(val) > maxAbs) maxAbs = Math.abs(val);
+        const vG = extractMetric(evG, metric, bpr);
+        ghostVals.push(vG);
       }
-      grid.push(rowVals);
     }
-    return { cols, rows, daysArr, pricesArr, grid, maxAbs };
+
+    if (!Number.isFinite(minY) || !Number.isFinite(maxY)) {
+      minY = -500;
+      maxY = 500;
+    }
+    minY = Math.min(minY, 0);
+    maxY = Math.max(maxY, 0);
+    const targetVal =
+      metric === 'pnl_usd' ? 0.25 * bpr : metric === 'pnl_pct' ? 25.0 : 0;
+    if (metric === 'pnl_usd' || metric === 'pnl_pct') {
+      maxY = Math.max(maxY, targetVal * 1.1);
+    }
+    const pad = Math.max((maxY - minY) * 0.14, 1e-3);
+    return {
+      prices,
+      vals,
+      t0Vals,
+      e1Vals,
+      ghostVals,
+      minY: minY - pad,
+      maxY: maxY + pad,
+      targetVal,
+    };
   }, [
-    viewMode,
-    xDomain,
-    frontDte,
-    activeLegs,
-    S0,
-    chain.risk_free_rate,
-    chain.carry_rate,
-    frontAtmIv,
-    optionstratMode,
-    beta,
+    betaS,
+    bpr,
+    expAtmIv,
+    expTTr,
+    ghostLegs,
     globalIvOffset,
+    holdDays,
+    legs,
+    maxHoldDays,
     metric,
-    metrics.capital,
+    priceRange.max,
+    priceRange.min,
+    pricingMode,
+    rate,
+    spot,
   ]);
 
-  // Draw Canvas2D frame
+  const vp: ViewportTransform = useMemo(
+    () => ({
+      minPrice: priceRange.min,
+      maxPrice: priceRange.max,
+      minY: sampled.minY,
+      maxY: sampled.maxY,
+      padLeft: PAD_LEFT,
+      padRight: PAD_RIGHT,
+      padTop: PAD_TOP,
+      padBottom: PAD_BOTTOM,
+      cssWidth: size.w,
+      cssHeight: size.h,
+    }),
+    [priceRange.max, priceRange.min, sampled.maxY, sampled.minY, size.h, size.w]
+  );
+
+  const vpRef = useRef<ViewportTransform>(vp);
+  vpRef.current = vp;
+  const evalRef = useRef(evalArgs);
+  evalRef.current = evalArgs;
+  const sigmaHorizonRef = useRef(sigmaHorizon);
+  sigmaHorizonRef.current = sigmaHorizon;
+
+  // Draw Base Canvas
   useEffect(() => {
-    const canvas = canvasRef.current;
+    const canvas = canvasBaseRef.current;
     if (!canvas) return;
+    const dpr = window.devicePixelRatio || 1;
+    canvas.width = Math.round(size.w * dpr);
+    canvas.height = Math.round(size.h * dpr);
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
-    const dpr = window.devicePixelRatio || 1;
-    const { w, h } = size;
-    canvas.width = Math.floor(w * dpr);
-    canvas.height = Math.floor(h * dpr);
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.save();
+    ctx.scale(dpr, dpr);
+    ctx.clearRect(0, 0, size.w, size.h);
 
-    // Clear terminal canvas background
-    ctx.fillStyle = '#090d14';
-    ctx.fillRect(0, 0, w, h);
+    const plotW = size.w - PAD_LEFT - PAD_RIGHT;
+    const plotH = size.h - PAD_TOP - PAD_BOTTOM;
 
-    const pad = { left: 66, right: 20, top: 28, bottom: 32 };
-    const plotW = Math.max(w - pad.left - pad.right, 10);
-    const plotH = Math.max(h - pad.top - pad.bottom, 10);
-
-    if (viewMode === 'heatmap' && heatmapData) {
-      const { cols, rows, daysArr, pricesArr, grid, maxAbs } = heatmapData;
-      const cellW = plotW / cols;
-      const cellH = plotH / rows;
-      const capScale = Math.max(maxAbs * 0.75, 100);
-
-      for (let rIdx = 0; rIdx < rows; rIdx++) {
-        for (let c = 0; c < cols; c++) {
-          const val = grid[rIdx][c];
-          const norm = Math.max(-1, Math.min(1, val / capScale));
-          if (norm >= 0) {
-            const a = 0.12 + 0.72 * Math.pow(norm, 0.75);
-            ctx.fillStyle = `rgba(16, 185, 129, ${a.toFixed(3)})`;
-          } else {
-            const a = 0.12 + 0.72 * Math.pow(-norm, 0.75);
-            ctx.fillStyle = `rgba(244, 63, 94, ${a.toFixed(3)})`;
-          }
-          const x = pad.left + c * cellW;
-          const y = pad.top + rIdx * cellH;
-          ctx.fillRect(x, y, cellW - 0.5, cellH - 0.5);
-
-          if (cellW >= 34 && cellH >= 13) {
-            ctx.fillStyle = 'rgba(241, 245, 249, 0.88)';
-            ctx.font = '500 9px "JetBrains Mono", monospace';
-            ctx.textAlign = 'center';
-            ctx.textBaseline = 'middle';
-            const txt =
-              metric === 'pnlPct'
-                ? `${val >= 0 ? '+' : ''}${val.toFixed(0)}%`
-                : `${val >= 0 ? '+' : ''}${Math.abs(val) >= 1000 ? (val / 1000).toFixed(1) + 'k' : Math.round(val)}`;
-            ctx.fillText(txt, x + cellW * 0.5, y + cellH * 0.5);
+    if (viewMode === 'heatmap') {
+      // Bilinear HiDPI ImageData heatmap: X = Spot, Y = Hold Days (0..maxHoldDays)
+      const gridW = Math.min(180, Math.max(60, Math.floor(plotW / 4)));
+      const gridH = Math.min(90, Math.max(40, Math.floor(plotH / 4)));
+      const off = document.createElement('canvas');
+      off.width = gridW;
+      off.height = gridH;
+      const octx = off.getContext('2d');
+      if (octx) {
+        const img = octx.createImageData(gridW, gridH);
+        const scaleAbs = Math.max(bpr * 0.35, 100);
+        for (let gy = 0; gy < gridH; gy++) {
+          const d = (1 - gy / Math.max(gridH - 1, 1)) * maxHoldDays;
+          for (let gx = 0; gx < gridW; gx++) {
+            const p =
+              vp.minPrice + (gx / Math.max(gridW - 1, 1)) * (vp.maxPrice - vp.minPrice);
+            const ev = evaluatePositionAtPoint(
+              legs,
+              p,
+              spot,
+              d,
+              rate,
+              expTTr,
+              expAtmIv,
+              pricingMode,
+              betaS,
+              0.5,
+              globalIvOffset
+            );
+            const val = ev.pnl_usd;
+            const norm = Math.max(-1, Math.min(1, val / scaleAbs));
+            const idx = (gy * gridW + gx) * 4;
+            if (norm >= 0) {
+              img.data[idx] = Math.round(18 + norm * 28);
+              img.data[idx + 1] = Math.round(32 + norm * 197);
+              img.data[idx + 2] = Math.round(38 + norm * 119);
+              img.data[idx + 3] = 225;
+            } else {
+              const k = -norm;
+              img.data[idx] = Math.round(32 + k * 223);
+              img.data[idx + 1] = Math.round(24 + k * 69);
+              img.data[idx + 2] = Math.round(30 + k * 78);
+              img.data[idx + 3] = 225;
+            }
           }
         }
+        octx.putImageData(img, 0, 0);
+        ctx.imageSmoothingEnabled = true;
+        ctx.drawImage(off, PAD_LEFT, PAD_TOP, plotW, plotH);
       }
 
-      // Spot horizontal reference line
-      const [xMin, xMax] = xDomain;
-      if (S0 >= xMin && S0 <= xMax) {
-        const spotY = pad.top + ((xMax - S0) / (xMax - xMin)) * plotH;
-        ctx.strokeStyle = 'rgba(34, 211, 238, 0.9)';
-        ctx.lineWidth = 1.5;
-        ctx.setLineDash([4, 3]);
-        ctx.beginPath();
-        ctx.moveTo(pad.left, spotY);
-        ctx.lineTo(pad.left + plotW, spotY);
-        ctx.stroke();
-        ctx.setLineDash([]);
-      }
-
-      // Y-axis price labels
-      ctx.fillStyle = '#94a3b8';
-      ctx.font = '500 10px "JetBrains Mono", monospace';
-      ctx.textAlign = 'right';
-      ctx.textBaseline = 'middle';
-      for (let rIdx = 0; rIdx < rows; rIdx += Math.max(1, Math.floor(rows / 8))) {
-        const y = pad.top + (rIdx + 0.5) * cellH;
-        ctx.fillText(pricesArr[rIdx].toFixed(0), pad.left - 8, y);
-      }
-
-      // X-axis time labels
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'top';
-      for (let c = 0; c < cols; c += Math.max(1, Math.floor(cols / 6))) {
-        const x = pad.left + (c + 0.5) * cellW;
-        ctx.fillText(fmtDaysOffset(daysArr[c]), x, pad.top + plotH + 8);
-      }
-
-      // Highlight hovered cell
-      if (hoverPos) {
-        const c = Math.floor((hoverPos.x - pad.left) / cellW);
-        const rIdx = Math.floor((hoverPos.y - pad.top) / cellH);
-        if (c >= 0 && c < cols && rIdx >= 0 && rIdx < rows) {
-          ctx.strokeStyle = '#e2e8f0';
-          ctx.lineWidth = 1.5;
-          ctx.strokeRect(pad.left + c * cellW, pad.top + rIdx * cellH, cellW, cellH);
-        }
-      }
+      // Spot vertical line
+      const sx = priceToX(spot, vp);
+      ctx.strokeStyle = 'rgba(255,255,255,0.45)';
+      ctx.setLineDash([4, 4]);
+      ctx.beginPath();
+      ctx.moveTo(sx, PAD_TOP);
+      ctx.lineTo(sx, PAD_TOP + plotH);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.restore();
       return;
     }
 
-    // --- CURVE MODE ---
-    const { spots, selPts, t0Pts, expPts, ghostVals, breakevens } = curveData;
-    const [xMin, xMax] = xDomain;
-    const selVals = selPts.map((p) => getMetricValue(p, metric));
-    const t0Vals = t0Pts.map((p) => getMetricValue(p, metric));
-    const expVals = expPts.map((p) => getMetricValue(p, metric));
-
-    // Determine clean Y domain
-    let yMin = Infinity;
-    let yMax = -Infinity;
-    const scanArr = (arr: number[]) => {
-      for (const v of arr) {
-        if (!Number.isFinite(v)) continue;
-        if (v < yMin) yMin = v;
-        if (v > yMax) yMax = v;
-      }
+    // 1. ±2σ & ±1σ translucent bands
+    const drawBand = (mult: number, fill: string, label: string) => {
+      const xL = Math.max(PAD_LEFT, priceToX(spot - mult * sigmaHorizon, vp));
+      const xR = Math.min(PAD_LEFT + plotW, priceToX(spot + mult * sigmaHorizon, vp));
+      if (xR <= xL) return;
+      ctx.fillStyle = fill;
+      ctx.fillRect(xL, PAD_TOP, xR - xL, plotH);
+      ctx.fillStyle = 'rgba(161, 169, 184, 0.72)';
+      ctx.font = '500 10px "IBM Plex Mono", monospace';
+      ctx.fillText(`-${label}`, xL + 4, PAD_TOP + 12);
+      ctx.fillText(`+${label}`, Math.max(xL + 28, xR - 28), PAD_TOP + 12);
     };
-    scanArr(selVals);
-    scanArr(t0Vals);
-    scanArr(expVals);
-    if (!optionstratMode && showGhost) scanArr(ghostVals);
-    if (!Number.isFinite(yMin) || !Number.isFinite(yMax) || yMax - yMin < 1e-6) {
-      yMin = -500;
-      yMax = 500;
-    }
-    // Always include 0 line comfortably
-    yMin = Math.min(yMin, 0);
-    yMax = Math.max(yMax, 0);
-    const yPad = (yMax - yMin) * 0.14;
-    yMin -= yPad;
-    yMax += yPad;
+    drawBand(2, 'rgba(96, 180, 255, 0.035)', '2σ');
+    drawBand(1, 'rgba(96, 180, 255, 0.055)', '1σ');
 
-    const toX = (s: number) => pad.left + ((s - xMin) / (xMax - xMin)) * plotW;
-    const toY = (v: number) => pad.top + ((yMax - v) / (yMax - yMin)) * plotH;
-    const zeroY = toY(0);
-
-    // ±1σ and ±2σ probability bands
-    const drawBand = (sd: number, color: string) => {
-      const lo = Math.max(xMin, S0 - sd * sigma1Move);
-      const hi = Math.min(xMax, S0 + sd * sigma1Move);
-      if (hi <= lo) return;
-      ctx.fillStyle = color;
-      ctx.fillRect(toX(lo), pad.top, toX(hi) - toX(lo), plotH);
-    };
-    drawBand(2.0, 'rgba(56, 189, 248, 0.035)');
-    drawBand(1.0, 'rgba(56, 189, 248, 0.065)');
-
-    // ±1σ / ±2σ subtle top labels
-    ctx.font = '500 9px "JetBrains Mono", monospace';
-    ctx.fillStyle = 'rgba(125, 211, 252, 0.55)';
-    ctx.textAlign = 'center';
-    for (const sd of [-2, -1, 1, 2]) {
-      const sVal = S0 + sd * sigma1Move;
-      if (sVal > xMin && sVal < xMax) {
-        const bx = toX(sVal);
-        ctx.strokeStyle = 'rgba(56, 189, 248, 0.12)';
-        ctx.lineWidth = 1;
-        ctx.setLineDash([2, 4]);
-        ctx.beginPath();
-        ctx.moveTo(bx, pad.top);
-        ctx.lineTo(bx, pad.top + plotH);
-        ctx.stroke();
-        ctx.setLineDash([]);
-        ctx.fillText(`${sd > 0 ? '+' : ''}${sd}σ`, bx, pad.top + 10);
-      }
-    }
-
-    // Horizontal grid lines + Y axis labels
-    const yTicks = 6;
-    ctx.font = '500 10px "JetBrains Mono", monospace';
-    ctx.textAlign = 'right';
-    ctx.textBaseline = 'middle';
+    // 2. Grid lines & Y-axis labels
+    const yTicks = 5;
+    ctx.font = '400 10.5px "IBM Plex Mono", monospace';
     for (let i = 0; i <= yTicks; i++) {
-      const v = yMin + ((yMax - yMin) * i) / yTicks;
-      const y = toY(v);
-      ctx.strokeStyle = 'rgba(30, 41, 59, 0.65)';
+      const v = vp.minY + ((vp.maxY - vp.minY) * i) / yTicks;
+      const py = yValToPx(v, vp);
+      ctx.strokeStyle = 'rgba(255,255,255,0.055)';
       ctx.lineWidth = 1;
       ctx.beginPath();
-      ctx.moveTo(pad.left, y);
-      ctx.lineTo(pad.left + plotW, y);
+      ctx.moveTo(PAD_LEFT, py);
+      ctx.lineTo(PAD_LEFT + plotW, py);
       ctx.stroke();
-      ctx.fillStyle = '#64748b';
-      ctx.fillText(fmtVal(v, metric), pad.left - 8, y);
+
+      ctx.fillStyle = '#6E7687';
+      const txt =
+        metric === 'pnl_usd'
+          ? fmtSigned(v, 0, '$', '')
+          : metric === 'pnl_pct'
+          ? fmtSigned(v, 0, '', '%')
+          : v.toFixed(1);
+      ctx.fillText(txt, PAD_LEFT + plotW + 6, py + 3);
     }
 
-    // Vertical grid lines + X axis price labels
-    const xTicks = 8;
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'top';
-    for (let i = 0; i <= xTicks; i++) {
-      const s = xMin + ((xMax - xMin) * i) / xTicks;
-      const x = toX(s);
-      ctx.strokeStyle = 'rgba(30, 41, 59, 0.45)';
-      ctx.lineWidth = 1;
-      ctx.beginPath();
-      ctx.moveTo(x, pad.top);
-      ctx.lineTo(x, pad.top + plotH);
-      ctx.stroke();
-      ctx.fillStyle = '#64748b';
-      const pct = ((s - S0) / S0) * 100;
-      ctx.fillText(`${s.toFixed(s >= 1000 ? 0 : 1)} (${pct >= 0 ? '+' : ''}${pct.toFixed(1)}%)`, x, pad.top + plotH + 8);
-    }
-
-    // Bold zero reference line
-    ctx.strokeStyle = 'rgba(148, 163, 184, 0.45)';
-    ctx.lineWidth = 1.25;
+    // Zero line
+    const zeroY = yValToPx(0, vp);
+    ctx.strokeStyle = 'rgba(255,255,255,0.20)';
+    ctx.lineWidth = 1;
     ctx.beginPath();
-    ctx.moveTo(pad.left, zeroY);
-    ctx.lineTo(pad.left + plotW, zeroY);
+    ctx.moveTo(PAD_LEFT, zeroY);
+    ctx.lineTo(PAD_LEFT + plotW, zeroY);
     ctx.stroke();
 
-    // Clip plot area for curves & fills
+    // +25% Profit Target line
+    if (metric === 'pnl_usd' || metric === 'pnl_pct') {
+      const tY = yValToPx(sampled.targetVal, vp);
+      if (tY >= PAD_TOP && tY <= PAD_TOP + plotH) {
+        ctx.save();
+        ctx.strokeStyle = 'rgba(46, 229, 157, 0.55)';
+        ctx.setLineDash([5, 5]);
+        ctx.beginPath();
+        ctx.moveTo(PAD_LEFT, tY);
+        ctx.lineTo(PAD_LEFT + plotW, tY);
+        ctx.stroke();
+        ctx.fillStyle = '#2EE59D';
+        ctx.font = '500 10px "IBM Plex Mono", monospace';
+        ctx.fillText('+25% Target', PAD_LEFT + 8, tY - 5);
+        ctx.restore();
+      }
+    }
+
+    // Spot vertical line
+    const spotX = priceToX(spot, vp);
     ctx.save();
+    ctx.strokeStyle = 'rgba(255,255,255,0.22)';
+    ctx.setLineDash([3, 4]);
     ctx.beginPath();
-    ctx.rect(pad.left, pad.top, plotW, plotH);
-    ctx.clip();
+    ctx.moveTo(spotX, PAD_TOP);
+    ctx.lineTo(spotX, PAD_TOP + plotH);
+    ctx.stroke();
+    ctx.restore();
 
-    // Selected Curve translucent GREEN fill above zero & RED fill below zero
-    const drawFill = (positive: boolean) => {
+    // Helper to stroke a polyline
+    const strokeSeries = (ys: number[], color: string, width: number, dash: number[] = []) => {
+      if (ys.length < 2) return;
       ctx.save();
+      ctx.strokeStyle = color;
+      ctx.lineWidth = width;
+      ctx.setLineDash(dash);
       ctx.beginPath();
-      if (positive) {
-        ctx.rect(pad.left, pad.top, plotW, Math.max(zeroY - pad.top, 0));
-      } else {
-        ctx.rect(pad.left, zeroY, plotW, Math.max(pad.top + plotH - zeroY, 0));
+      for (let i = 0; i < ys.length; i++) {
+        const px = priceToX(sampled.prices[i], vp);
+        const py = yValToPx(ys[i], vp);
+        if (i === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
       }
-      ctx.clip();
-
-      ctx.beginPath();
-      ctx.moveTo(toX(spots[0]), zeroY);
-      for (let i = 0; i < spots.length; i++) {
-        ctx.lineTo(toX(spots[i]), toY(selVals[i]));
-      }
-      ctx.lineTo(toX(spots[spots.length - 1]), zeroY);
-      ctx.closePath();
-
-      const grad = ctx.createLinearGradient(0, pad.top, 0, pad.top + plotH);
-      if (positive) {
-        grad.addColorStop(0, 'rgba(16, 185, 129, 0.34)');
-        grad.addColorStop(1, 'rgba(16, 185, 129, 0.04)');
-      } else {
-        grad.addColorStop(0, 'rgba(244, 63, 94, 0.05)');
-        grad.addColorStop(1, 'rgba(244, 63, 94, 0.36)');
-      }
-      ctx.fillStyle = grad;
-      ctx.fill();
+      ctx.stroke();
       ctx.restore();
     };
-    drawFill(true);
-    drawFill(false);
 
-    // Front Expiry dashed curve
-    ctx.strokeStyle = 'rgba(245, 158, 11, 0.65)';
-    ctx.lineWidth = 1.5;
-    ctx.setLineDash([5, 4]);
-    ctx.beginPath();
-    for (let i = 0; i < spots.length; i++) {
-      const x = toX(spots[i]);
-      const y = toY(expVals[i]);
-      if (i === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
+    // Pinned Ghost overlay
+    if (sampled.ghostVals.length === sampled.prices.length) {
+      strokeSeries(sampled.ghostVals, 'rgba(96, 180, 255, 0.55)', 1.35, [5, 4]);
     }
+
+    // T+0 icy-blue curve & E1 dashed amber curve
+    strokeSeries(sampled.t0Vals, 'rgba(96, 180, 255, 0.45)', 1.15);
+    strokeSeries(sampled.e1Vals, 'rgba(242, 184, 75, 0.55)', 1.2, [4, 4]);
+
+    // Profit tent fill (jade above zero, coral below zero)
+    const jadeGrad = ctx.createLinearGradient(0, PAD_TOP, 0, zeroY);
+    jadeGrad.addColorStop(0, 'rgba(46, 229, 157, 0.34)');
+    jadeGrad.addColorStop(1, 'rgba(46, 229, 157, 0.02)');
+
+    const coralGrad = ctx.createLinearGradient(0, zeroY, 0, PAD_TOP + plotH);
+    coralGrad.addColorStop(0, 'rgba(255, 93, 108, 0.02)');
+    coralGrad.addColorStop(1, 'rgba(255, 93, 108, 0.32)');
+
+    // Fill positive region
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(PAD_LEFT, PAD_TOP, plotW, Math.max(0, zeroY - PAD_TOP));
+    ctx.clip();
+    ctx.beginPath();
+    ctx.moveTo(priceToX(sampled.prices[0], vp), zeroY);
+    for (let i = 0; i < sampled.prices.length; i++) {
+      ctx.lineTo(priceToX(sampled.prices[i], vp), yValToPx(sampled.vals[i], vp));
+    }
+    ctx.lineTo(priceToX(sampled.prices[sampled.prices.length - 1], vp), zeroY);
+    ctx.closePath();
+    ctx.fillStyle = jadeGrad;
+    ctx.fill();
+    ctx.restore();
+
+    // Fill negative region
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(PAD_LEFT, zeroY, plotW, Math.max(0, PAD_TOP + plotH - zeroY));
+    ctx.clip();
+    ctx.beginPath();
+    ctx.moveTo(priceToX(sampled.prices[0], vp), zeroY);
+    for (let i = 0; i < sampled.prices.length; i++) {
+      ctx.lineTo(priceToX(sampled.prices[i], vp), yValToPx(sampled.vals[i], vp));
+    }
+    ctx.lineTo(priceToX(sampled.prices[sampled.prices.length - 1], vp), zeroY);
+    ctx.closePath();
+    ctx.fillStyle = coralGrad;
+    ctx.fill();
+    ctx.restore();
+
+    // Main curve split cleanly at zero crossings
+    for (let i = 0; i < sampled.prices.length - 1; i++) {
+      const p1 = sampled.prices[i];
+      const p2 = sampled.prices[i + 1];
+      const v1 = sampled.vals[i];
+      const v2 = sampled.vals[i + 1];
+      const x1 = priceToX(p1, vp);
+      const y1 = yValToPx(v1, vp);
+      const x2 = priceToX(p2, vp);
+      const y2 = yValToPx(v2, vp);
+
+      if ((v1 >= 0 && v2 >= 0) || (v1 < 0 && v2 < 0)) {
+        ctx.strokeStyle = v1 >= 0 ? '#2EE59D' : '#FF5D6C';
+        ctx.lineWidth = 1.85;
+        ctx.beginPath();
+        ctx.moveTo(x1, y1);
+        ctx.lineTo(x2, y2);
+        ctx.stroke();
+      } else {
+        const frac = Math.abs(v1) / Math.max(Math.abs(v1) + Math.abs(v2), 1e-9);
+        const xz = x1 + (x2 - x1) * frac;
+        ctx.lineWidth = 1.85;
+        ctx.strokeStyle = v1 >= 0 ? '#2EE59D' : '#FF5D6C';
+        ctx.beginPath();
+        ctx.moveTo(x1, y1);
+        ctx.lineTo(xz, zeroY);
+        ctx.stroke();
+        ctx.strokeStyle = v2 >= 0 ? '#2EE59D' : '#FF5D6C';
+        ctx.beginPath();
+        ctx.moveTo(xz, zeroY);
+        ctx.lineTo(x2, y2);
+        ctx.stroke();
+      }
+    }
+
+    // Amber plateau bracket on zero line
+    if (plateauSd && metric === 'pnl_usd') {
+      const pLeft = spot - plateauSd.down * sigmaHorizon;
+      const pRight = spot + plateauSd.up * sigmaHorizon;
+      const xL = Math.max(PAD_LEFT, priceToX(pLeft, vp));
+      const xR = Math.min(PAD_LEFT + plotW, priceToX(pRight, vp));
+      if (xR > xL + 8) {
+        ctx.save();
+        ctx.strokeStyle = '#F2B84B';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(xL, zeroY - 4);
+        ctx.lineTo(xL, zeroY + 4);
+        ctx.moveTo(xL, zeroY);
+        ctx.lineTo(xR, zeroY);
+        ctx.moveTo(xR, zeroY - 4);
+        ctx.lineTo(xR, zeroY + 4);
+        ctx.stroke();
+        ctx.fillStyle = '#F2B84B';
+        ctx.font = '500 10.5px "IBM Plex Mono", monospace';
+        const minP = Math.min(plateauSd.down, plateauSd.up);
+        ctx.fillText(`±${minP.toFixed(1)}σ`, (xL + xR) / 2 - 18, zeroY - 7);
+        ctx.restore();
+      }
+    }
+
+    // Breakeven dots (collision-avoided)
+    const bes: number[] = [];
+    for (let i = 0; i < sampled.vals.length - 1; i++) {
+      const v1 = sampled.vals[i];
+      const v2 = sampled.vals[i + 1];
+      if ((v1 < 0 && v2 >= 0) || (v1 >= 0 && v2 < 0)) {
+        const f = Math.abs(v1) / Math.max(Math.abs(v1) + Math.abs(v2), 1e-9);
+        bes.push(sampled.prices[i] + (sampled.prices[i + 1] - sampled.prices[i]) * f);
+      }
+    }
+    let lastBeLabelX = -100;
+    for (const be of bes) {
+      const bx = priceToX(be, vp);
+      ctx.fillStyle = '#F2F4F8';
+      ctx.beginPath();
+      ctx.arc(bx, zeroY, 3.2, 0, Math.PI * 2);
+      ctx.fill();
+      if (bx - lastBeLabelX > 52) {
+        ctx.fillStyle = '#A1A9B8';
+        ctx.font = '500 10px "IBM Plex Mono", monospace';
+        ctx.fillText(be.toFixed(0), bx - 14, zeroY + 14);
+        lastBeLabelX = bx;
+      }
+    }
+
+    // X-axis price ticks
+    ctx.fillStyle = '#6E7687';
+    ctx.font = '400 10.5px "IBM Plex Mono", monospace';
+    for (let i = 0; i <= 6; i++) {
+      const p = vp.minPrice + ((vp.maxPrice - vp.minPrice) * i) / 6;
+      const px = priceToX(p, vp);
+      ctx.fillText(p.toFixed(0), px - 14, PAD_TOP + plotH + 16);
+    }
+
+    ctx.restore();
+  }, [
+    betaS,
+    bpr,
+    expAtmIv,
+    expTTr,
+    globalIvOffset,
+    legs,
+    maxHoldDays,
+    metric,
+    plateauSd,
+    pricingMode,
+    rate,
+    sampled,
+    sigmaHorizon,
+    size.h,
+    size.w,
+    spot,
+    viewMode,
+    vp,
+  ]);
+
+  // Overlay Canvas + 0-React-Commit rAF HUD Loop
+  const pointerRef = useRef<{ active: boolean; x: number; y: number }>({
+    active: false,
+    x: 0,
+    y: 0,
+  });
+  const hudPosRef = useRef<{ x: number; y: number }>({ x: 40, y: 40 });
+  const overlayRafRef = useRef<number | null>(null);
+  const lastFrameTsRef = useRef<number>(performance.now());
+  const dragRef = useRef<{ dragging: boolean; startX: number; startMin: number; startMax: number }>({
+    dragging: false,
+    startX: 0,
+    startMin: 0,
+    startMax: 0,
+  });
+
+  const renderOverlayFrame = useCallback(() => {
+    overlayRafRef.current = null;
+    const canvas = canvasOverlayRef.current;
+    if (!canvas) return;
+    const dpr = window.devicePixelRatio || 1;
+    const curVp = vpRef.current;
+    if (
+      canvas.width !== Math.round(curVp.cssWidth * dpr) ||
+      canvas.height !== Math.round(curVp.cssHeight * dpr)
+    ) {
+      canvas.width = Math.round(curVp.cssWidth * dpr);
+      canvas.height = Math.round(curVp.cssHeight * dpr);
+    }
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    ctx.save();
+    ctx.scale(dpr, dpr);
+    ctx.clearRect(0, 0, curVp.cssWidth, curVp.cssHeight);
+
+    const ptr = pointerRef.current;
+    if (!ptr.active) {
+      if (hudRefs.current.container) {
+        hudRefs.current.container.style.opacity = '0';
+      }
+      ctx.restore();
+      return;
+    }
+
+    const plotW = curVp.cssWidth - curVp.padLeft - curVp.padRight;
+    const plotH = curVp.cssHeight - curVp.padTop - curVp.padBottom;
+    const clampedX = Math.max(curVp.padLeft, Math.min(curVp.padLeft + plotW, ptr.x));
+    const price = xToPrice(clampedX, curVp);
+    const ea = evalRef.current;
+
+    const ev = evaluatePositionAtPoint(
+      ea.legs,
+      price,
+      ea.spot,
+      ea.holdDays,
+      ea.rate,
+      ea.expTTr,
+      ea.expAtmIv,
+      ea.pricingMode,
+      ea.betaS,
+      0.5,
+      ea.globalIvOffset
+    );
+    const yVal = extractMetric(ev, ea.metric, ea.bpr);
+    const dotY = Math.max(curVp.padTop, Math.min(curVp.padTop + plotH, yValToPx(yVal, curVp)));
+
+    // 1px dashed crosshair
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.28)';
+    ctx.lineWidth = 1;
+    ctx.setLineDash([3, 3]);
+    ctx.beginPath();
+    ctx.moveTo(clampedX, curVp.padTop);
+    ctx.lineTo(clampedX, curVp.padTop + plotH);
     ctx.stroke();
     ctx.setLineDash([]);
 
-    // Optional OptionStrat Ghost comparison curve (in Realistic mode)
-    if (!optionstratMode && showGhost) {
-      ctx.strokeStyle = 'rgba(167, 139, 250, 0.72)';
-      ctx.lineWidth = 1.5;
-      ctx.setLineDash([3, 3]);
-      ctx.beginPath();
-      for (let i = 0; i < spots.length; i++) {
-        const x = toX(spots[i]);
-        const y = toY(ghostVals[i]);
-        if (i === 0) ctx.moveTo(x, y);
-        else ctx.lineTo(x, y);
-      }
-      ctx.stroke();
-      ctx.setLineDash([]);
-    }
-
-    // T+0 cyan line
-    ctx.strokeStyle = 'rgba(34, 211, 238, 0.78)';
-    ctx.lineWidth = 1.6;
+    // 4.5px glowing dot snapped to exact analytic curve
+    const dotColor = ev.pnl_usd >= 0 ? '#2EE59D' : '#FF5D6C';
+    ctx.save();
+    ctx.shadowColor = dotColor;
+    ctx.shadowBlur = 10;
+    ctx.fillStyle = dotColor;
     ctx.beginPath();
-    for (let i = 0; i < spots.length; i++) {
-      const x = toX(spots[i]);
-      const y = toY(t0Vals[i]);
-      if (i === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
-    }
+    ctx.arc(clampedX, dotY, 4.5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+
+    ctx.strokeStyle = '#090A0D';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.arc(clampedX, dotY, 4.5, 0, Math.PI * 2);
     ctx.stroke();
 
-    // Primary Selected-Date/Minute Curve (Green >= 0, Red < 0)
-    const drawPrimaryClip = (positive: boolean, strokeColor: string) => {
-      ctx.save();
-      ctx.beginPath();
-      if (positive) {
-        ctx.rect(pad.left, pad.top, plotW, Math.max(zeroY - pad.top + 1, 0));
-      } else {
-        ctx.rect(pad.left, zeroY - 1, plotW, Math.max(pad.top + plotH - zeroY + 1, 0));
-      }
-      ctx.clip();
-      ctx.strokeStyle = strokeColor;
-      ctx.lineWidth = 2.5;
-      ctx.beginPath();
-      for (let i = 0; i < spots.length; i++) {
-        const x = toX(spots[i]);
-        const y = toY(selVals[i]);
-        if (i === 0) ctx.moveTo(x, y);
-        else ctx.lineTo(x, y);
-      }
-      ctx.stroke();
-      ctx.restore();
-    };
-    drawPrimaryClip(true, '#10b981');
-    drawPrimaryClip(false, '#f43f5e');
+    // Update 5-row HUD directly on DOM
+    const now = performance.now();
+    const dtMs = now - lastFrameTsRef.current;
+    lastFrameTsRef.current = now;
+    const reduced =
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    hudPosRef.current = stepHudPosition(
+      hudPosRef.current,
+      clampedX,
+      dotY,
+      curVp,
+      dtMs,
+      reduced
+    );
+    const sigMove = (price - ea.spot) / Math.max(sigmaHorizonRef.current, 1e-6);
+    updateHudDomDirect(
+      hudRefs.current,
+      hudPosRef.current,
+      price,
+      ea.spot,
+      sigMove,
+      ev.pnl_usd,
+      ea.bpr
+    );
 
-    ctx.restore(); // unclip
+    ctx.restore();
+  }, []);
 
-    // Lower / Upper Exit Trigger markers (-5% capital)
-    const drawExitTrigger = (price: number | null, label: string) => {
-      if (price === null || price < xMin || price > xMax) return;
-      const ex = toX(price);
-      ctx.strokeStyle = 'rgba(251, 146, 60, 0.65)';
-      ctx.lineWidth = 1.25;
-      ctx.setLineDash([4, 3]);
-      ctx.beginPath();
-      ctx.moveTo(ex, pad.top);
-      ctx.lineTo(ex, pad.top + plotH);
-      ctx.stroke();
-      ctx.setLineDash([]);
+  const scheduleOverlay = useCallback(() => {
+    if (overlayRafRef.current !== null) return;
+    overlayRafRef.current = window.requestAnimationFrame(renderOverlayFrame);
+  }, [renderOverlayFrame]);
 
-      const pillTxt = `${label} ${price.toFixed(0)}`;
-      ctx.font = '600 9px "JetBrains Mono", monospace';
-      const tw = ctx.measureText(pillTxt).width + 10;
-      ctx.fillStyle = 'rgba(251, 146, 60, 0.16)';
-      ctx.strokeStyle = 'rgba(251, 146, 60, 0.65)';
-      ctx.lineWidth = 1;
-      ctx.beginPath();
-      ctx.roundRect(ex - tw / 2, pad.top + plotH - 19, tw, 15, 3);
-      ctx.fill();
-      ctx.stroke();
-      ctx.fillStyle = '#fdba74';
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      ctx.fillText(pillTxt, ex, pad.top + plotH - 11.5);
-    };
-    drawExitTrigger(metrics.lower_exit_trigger, 'EXIT');
-    drawExitTrigger(metrics.upper_exit_trigger, 'EXIT');
-
-    // Spot vertical marker + top pill
-    if (S0 >= xMin && S0 <= xMax) {
-      const sx = toX(S0);
-      ctx.strokeStyle = 'rgba(226, 232, 240, 0.65)';
-      ctx.lineWidth = 1.25;
-      ctx.setLineDash([4, 3]);
-      ctx.beginPath();
-      ctx.moveTo(sx, pad.top);
-      ctx.lineTo(sx, pad.top + plotH);
-      ctx.stroke();
-      ctx.setLineDash([]);
-
-      const spotTxt = `SPOT ${S0.toFixed(S0 >= 1000 ? 1 : 2)}`;
-      ctx.font = '600 10px "JetBrains Mono", monospace';
-      const tw = ctx.measureText(spotTxt).width + 12;
-      ctx.fillStyle = '#0f172a';
-      ctx.strokeStyle = '#38bdf8';
-      ctx.lineWidth = 1;
-      ctx.beginPath();
-      ctx.roundRect(sx - tw / 2, 6, tw, 18, 4);
-      ctx.fill();
-      ctx.stroke();
-      ctx.fillStyle = '#e0f2fe';
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      ctx.fillText(spotTxt, sx, 15);
-    }
-
-    // Breakeven pills along the zero line
-    for (const be of breakevens.slice(0, 4)) {
-      if (be < xMin || be > xMax) continue;
-      const bx = toX(be);
-      ctx.fillStyle = '#10b981';
-      ctx.beginPath();
-      ctx.arc(bx, zeroY, 3.5, 0, Math.PI * 2);
-      ctx.fill();
-
-      const beTxt = `BE ${be.toFixed(be >= 1000 ? 0 : 1)}`;
-      ctx.font = '600 9px "JetBrains Mono", monospace';
-      const tw = ctx.measureText(beTxt).width + 10;
-      const py = zeroY > pad.top + 26 ? zeroY - 20 : zeroY + 6;
-      ctx.fillStyle = 'rgba(15, 23, 42, 0.92)';
-      ctx.strokeStyle = 'rgba(16, 185, 129, 0.65)';
-      ctx.lineWidth = 1;
-      ctx.beginPath();
-      ctx.roundRect(bx - tw / 2, py, tw, 15, 3);
-      ctx.fill();
-      ctx.stroke();
-      ctx.fillStyle = '#6ee7b7';
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      ctx.fillText(beTxt, bx, py + 7.5);
-    }
-
-    // Crosshair on hover
-    if (hoverPos && hoverPos.x >= pad.left && hoverPos.x <= pad.left + plotW && hoverPos.y >= pad.top && hoverPos.y <= pad.top + plotH) {
-      const sHover = xMin + ((hoverPos.x - pad.left) / plotW) * (xMax - xMin);
-      const idx = Math.max(0, Math.min(spots.length - 1, Math.round(((sHover - xMin) / (xMax - xMin)) * (spots.length - 1))));
-      const valY = toY(selVals[idx]);
-
-      ctx.strokeStyle = 'rgba(148, 163, 184, 0.45)';
-      ctx.lineWidth = 1;
-      ctx.setLineDash([3, 3]);
-      ctx.beginPath();
-      ctx.moveTo(hoverPos.x, pad.top);
-      ctx.lineTo(hoverPos.x, pad.top + plotH);
-      ctx.moveTo(pad.left, valY);
-      ctx.lineTo(pad.left + plotW, valY);
-      ctx.stroke();
-      ctx.setLineDash([]);
-
-      ctx.fillStyle = selVals[idx] >= 0 ? '#10b981' : '#f43f5e';
-      ctx.strokeStyle = '#ffffff';
-      ctx.lineWidth = 1.5;
-      ctx.beginPath();
-      ctx.arc(hoverPos.x, valY, 4.5, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.stroke();
-    }
-  }, [size, viewMode, curveData, heatmapData, xDomain, S0, sigma1Move, metric, optionstratMode, showGhost, metrics.lower_exit_trigger, metrics.upper_exit_trigger, hoverPos]);
-
-  // Floating HUD readout at cursor
-  const hudInfo = useMemo(() => {
-    if (!hoverPos) return null;
-    const pad = { left: 66, right: 20, top: 28, bottom: 32 };
-    const plotW = Math.max(size.w - pad.left - pad.right, 10);
-    const plotH = Math.max(size.h - pad.top - pad.bottom, 10);
-    if (hoverPos.x < pad.left || hoverPos.x > pad.left + plotW || hoverPos.y < pad.top || hoverPos.y > pad.top + plotH) {
-      return null;
-    }
-
-    const [xMin, xMax] = xDomain;
-    let cursorSpot: number;
-    let cursorDays = daysForward;
-
-    if (viewMode === 'heatmap' && heatmapData) {
-      const c = Math.max(0, Math.min(heatmapData.cols - 1, Math.floor(((hoverPos.x - pad.left) / plotW) * heatmapData.cols)));
-      const rIdx = Math.max(0, Math.min(heatmapData.rows - 1, Math.floor(((hoverPos.y - pad.top) / plotH) * heatmapData.rows)));
-      cursorSpot = heatmapData.pricesArr[rIdx];
-      cursorDays = heatmapData.daysArr[c];
-    } else {
-      cursorSpot = xMin + ((hoverPos.x - pad.left) / plotW) * (xMax - xMin);
-    }
-
-    const baseParams = {
-      S0,
-      r: chain.risk_free_rate,
-      carryRate: chain.carry_rate,
-      frontDte,
-      frontAtmIv,
-      beta: optionstratMode ? 0 : beta,
-      globalIvOffset,
-      optionstratMode,
-      capital: metrics.capital,
-    };
-    const sel = evaluatePoint(activeLegs, cursorSpot, { ...baseParams, daysForward: cursorDays });
-    const t0 = evaluatePoint(activeLegs, cursorSpot, { ...baseParams, daysForward: 0 });
-    const exp = evaluatePoint(activeLegs, cursorSpot, { ...baseParams, daysForward: frontDte });
-    const pctMove = ((cursorSpot - S0) / S0) * 100;
-
-    return { cursorSpot, cursorDays, pctMove, sel, t0, exp, flipLeft: hoverPos.x > size.w * 0.65 };
-  }, [hoverPos, size, xDomain, viewMode, heatmapData, daysForward, S0, chain.risk_free_rate, chain.carry_rate, frontDte, frontAtmIv, optionstratMode, beta, globalIvOffset, metrics.capital, activeLegs]);
-
-  // Mouse handlers (wheel zoom, click-drag pan, double-click reset)
-  const handleWheel = (e: React.WheelEvent<HTMLCanvasElement>) => {
-    e.preventDefault();
-    const rect = e.currentTarget.getBoundingClientRect();
-    const padLeft = 66;
-    const plotW = Math.max(size.w - 86, 10);
-    const relX = Math.max(0, Math.min(1, (e.clientX - rect.left - padLeft) / plotW));
-    const [xMin, xMax] = xDomain;
-    const center = xMin + relX * (xMax - xMin);
-    const factor = e.deltaY > 0 ? 1.12 : 0.89;
-    const newSpan = Math.max(S0 * 0.015, Math.min(S0 * 0.85, (xMax - xMin) * factor));
-    const newMin = Math.max(1, center - relX * newSpan);
-    setXDomain([newMin, newMin + newSpan]);
-  };
-
-  const handleMouseDown = (e: React.MouseEvent<HTMLCanvasElement>) => {
-    if (viewMode === 'heatmap') return;
-    dragRef.current = { dragging: true, startX: e.clientX, startDomain: xDomain };
-  };
-
-  const handleMouseMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
-    const rect = e.currentTarget.getBoundingClientRect();
-    setHoverPos({ x: e.clientX - rect.left, y: e.clientY - rect.top });
-    if (dragRef.current.dragging) {
-      const dx = e.clientX - dragRef.current.startX;
-      const plotW = Math.max(size.w - 86, 10);
-      const [sMin, sMax] = dragRef.current.startDomain;
-      const shift = -(dx / plotW) * (sMax - sMin);
-      const nMin = Math.max(1, sMin + shift);
-      setXDomain([nMin, nMin + (sMax - sMin)]);
-    }
-  };
-
-  const handleMouseUp = () => {
-    dragRef.current.dragging = false;
-  };
+  useEffect(() => {
+    scheduleOverlay();
+  }, [legs, holdDays, metric, pricingMode, viewMode, globalIvOffset, betaS, scheduleOverlay]);
 
   return (
-    <div className="flex flex-col h-full bg-[#090d14] select-none">
-      {/* Chart Header Toolbar */}
-      <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 border-b border-slate-800/80 bg-[#0c121d]">
-        {/* Metric Tabs + Heatmap Toggle */}
-        <div className="flex items-center gap-1">
-          {METRIC_TABS.map((t) => (
-            <button
-              key={t.key}
-              onClick={() => {
-                setMetric(t.key);
-                if (viewMode === 'heatmap' && t.key !== 'pnl' && t.key !== 'pnlPct') {
-                  setViewMode('curve');
-                }
-              }}
-              className={`px-2 py-0.5 text-[11px] font-medium rounded transition-colors cursor-pointer ${
-                metric === t.key && viewMode === 'curve'
-                  ? 'bg-cyan-500/20 text-cyan-300 border border-cyan-500/40'
-                  : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/70 border border-transparent'
-              }`}
-            >
-              {t.label}
-            </button>
-          ))}
-          <div className="w-px h-4 bg-slate-800 mx-1" />
-          <button
-            onClick={() => setViewMode(viewMode === 'heatmap' ? 'curve' : 'heatmap')}
-            className={`px-2 py-0.5 text-[11px] font-medium rounded transition-colors cursor-pointer ${
-              viewMode === 'heatmap'
-                ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
-                : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/70 border border-transparent'
-            }`}
-          >
-            Date × Price Heatmap
-          </button>
-        </div>
+    <div
+      ref={containerRef}
+      tabIndex={0}
+      data-testid="payoff-stage"
+      onPointerMove={(e) => {
+        const rect = e.currentTarget.getBoundingClientRect();
+        const x = e.clientX - rect.left;
+        const y = e.clientY - rect.top;
+        if (dragRef.current.dragging) {
+          const plotW = Math.max(1, size.w - PAD_LEFT - PAD_RIGHT);
+          const span = dragRef.current.startMax - dragRef.current.startMin;
+          const dxPx = x - dragRef.current.startX;
+          const dPrice = -(dxPx / plotW) * span;
+          setPriceRange({
+            min: dragRef.current.startMin + dPrice,
+            max: dragRef.current.startMax + dPrice,
+          });
+        }
+        pointerRef.current = { active: true, x, y };
+        scheduleOverlay();
+      }}
+      onPointerDown={(e) => {
+        const rect = e.currentTarget.getBoundingClientRect();
+        dragRef.current = {
+          dragging: true,
+          startX: e.clientX - rect.left,
+          startMin: priceRange.min,
+          startMax: priceRange.max,
+        };
+      }}
+      onPointerUp={() => {
+        dragRef.current.dragging = false;
+      }}
+      onPointerLeave={() => {
+        dragRef.current.dragging = false;
+        pointerRef.current.active = false;
+        scheduleOverlay();
+      }}
+      onDoubleClick={() => {
+        const half = Math.max(spot * frontIv * Math.sqrt(frontT) * 3.2, spot * 0.04);
+        setPriceRange({ min: spot - half, max: spot + half });
+      }}
+      onWheel={(e) => {
+        e.preventDefault();
+        const rect = e.currentTarget.getBoundingClientRect();
+        const mouseX = e.clientX - rect.left;
+        const next = applyCursorCenteredZoom(
+          vpRef.current,
+          mouseX,
+          e.deltaY,
+          spot * 0.01,
+          spot * 1.2
+        );
+        setPriceRange({ min: next.minPrice, max: next.maxPrice });
+      }}
+      onKeyDown={(e) => {
+        if (e.key === 'Escape') {
+          pointerRef.current.active = false;
+          scheduleOverlay();
+        } else if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+          e.preventDefault();
+          const stepPx =
+            ((0.05 * sigmaHorizon) / Math.max(vp.maxPrice - vp.minPrice, 1e-6)) *
+            (size.w - PAD_LEFT - PAD_RIGHT);
+          const curX = pointerRef.current.active
+            ? pointerRef.current.x
+            : priceToX(spot, vp);
+          pointerRef.current = {
+            active: true,
+            x: curX + (e.key === 'ArrowRight' ? stepPx : -stepPx),
+            y: PAD_TOP + 60,
+          };
+          scheduleOverlay();
+        }
+      }}
+      className="relative flex-1 min-h-0 select-none overflow-hidden outline-none"
+    >
+      <canvas
+        ref={canvasBaseRef}
+        className="absolute inset-0 h-full w-full"
+      />
+      <canvas
+        ref={canvasOverlayRef}
+        className="pointer-events-none absolute inset-0 h-full w-full"
+      />
 
-        {/* Mode Toggle: OptionStrat vs Realistic + Ghost + Legend */}
-        <div className="flex items-center gap-2">
-          {!optionstratMode && viewMode === 'curve' && (
-            <label className="flex items-center gap-1.5 text-[11px] text-violet-300/90 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={showGhost}
-                onChange={(e) => setShowGhost(e.target.checked)}
-                className="rounded border-slate-700 bg-slate-900 accent-violet-400"
-              />
-              <span>OptionStrat Ghost</span>
-            </label>
-          )}
-          <div className="inline-flex rounded-md bg-slate-900 p-0.5 border border-slate-800">
-            <button
-              onClick={() => onToggleOptionstrat(false)}
-              className={`px-2.5 py-0.5 text-[11px] font-medium rounded transition-colors cursor-pointer ${
-                !optionstratMode
-                  ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
-                  : 'text-slate-400 hover:text-slate-200'
-              }`}
-              title="Two-Way Forward-Variance Conservation, Spot-Vol Beta, Realistic Bid-Ask Slippage & Fees"
+      {/* Strict 5-Row Liquid Glass Hover HUD (0 React commits on pointermove) */}
+      <div
+        ref={(el) => {
+          hudRefs.current.container = el;
+        }}
+        data-testid="hover-hud"
+        className="glass-elevated pointer-events-none absolute left-0 top-0 z-20 w-[196px] border-l-2 border-l-[#2EE59D] p-2.5 opacity-0 transition-opacity duration-75"
+      >
+        <div className="space-y-1 text-[11.5px]">
+          <div data-testid="hud-row-price" className="flex items-baseline justify-between">
+            <span className="text-[#A1A9B8]">Price</span>
+            <span
+              ref={(el) => {
+                hudRefs.current.priceVal = el;
+              }}
+              className="num text-[15px] font-semibold text-[#F2F4F8]"
             >
-              Realistic (Spot-Vol / Fwd-Var)
-            </button>
-            <button
-              onClick={() => onToggleOptionstrat(true)}
-              className={`px-2.5 py-0.5 text-[11px] font-medium rounded transition-colors cursor-pointer ${
-                optionstratMode
-                  ? 'bg-violet-500/25 text-violet-200 border border-violet-500/40'
-                  : 'text-slate-400 hover:text-slate-200'
-              }`}
-              title="Constant IV (atm_ratio=1.0), beta=0, mid fills, zero exit drag (T+0 at spot = $0.00)"
-            >
-              OptionStrat (Mid / Const-IV)
-            </button>
+              —
+            </span>
           </div>
-          <button
-            onClick={resetZoom}
-            className="px-2 py-0.5 text-[10px] text-slate-400 hover:text-slate-100 border border-slate-800 hover:border-slate-700 rounded cursor-pointer"
-            title="Double-click chart to reset zoom"
-          >
-            Reset Zoom
-          </button>
+          <div data-testid="hud-row-move" className="flex items-baseline justify-between">
+            <span className="text-[#A1A9B8]">Move</span>
+            <span
+              ref={(el) => {
+                hudRefs.current.moveVal = el;
+              }}
+              className="num font-medium"
+            >
+              —
+            </span>
+          </div>
+          <div data-testid="hud-row-sigma" className="flex items-center justify-between gap-2">
+            <span className="text-[#A1A9B8]">σ move</span>
+            <div className="flex items-center gap-1.5">
+              <div className="relative h-1.5 w-[64px] rounded-full bg-white/10">
+                <div
+                  ref={(el) => {
+                    hudRefs.current.sigmaTick = el;
+                  }}
+                  className="absolute top-1/2 h-2.5 w-1 -translate-x-1/2 -translate-y-1/2 rounded-full bg-[#F2B84B]"
+                  style={{ left: '50%' }}
+                />
+              </div>
+              <span
+                ref={(el) => {
+                  hudRefs.current.sigmaVal = el;
+                }}
+                className="num text-[#F2F4F8]"
+              >
+                —
+              </span>
+            </div>
+          </div>
+          <div data-testid="hud-row-pnl" className="flex items-baseline justify-between">
+            <span className="text-[#A1A9B8]">P&amp;L</span>
+            <span
+              ref={(el) => {
+                hudRefs.current.pnlVal = el;
+              }}
+              className="num font-semibold"
+            >
+              —
+            </span>
+          </div>
+          <div data-testid="hud-row-ret" className="flex items-baseline justify-between">
+            <span className="text-[#A1A9B8]">Return</span>
+            <span
+              ref={(el) => {
+                hudRefs.current.retVal = el;
+              }}
+              className="num text-[11px]"
+            >
+              —
+            </span>
+          </div>
         </div>
       </div>
 
-      {/* Canvas Container */}
-      <div ref={containerRef} className="relative flex-1 min-h-0 w-full overflow-hidden">
-        <canvas
-          ref={canvasRef}
-          style={{ width: size.w, height: size.h }}
-          className="block cursor-crosshair"
-          onWheel={handleWheel}
-          onMouseDown={handleMouseDown}
-          onMouseMove={handleMouseMove}
-          onMouseUp={handleMouseUp}
-          onMouseLeave={() => {
-            dragRef.current.dragging = false;
-            setHoverPos(null);
+      {/* Floating Glass Scrubber Pill */}
+      <div
+        onPointerDown={(e) => e.stopPropagation()}
+        className="glass-elevated absolute bottom-2 left-1/2 z-20 flex -translate-x-1/2 items-center gap-3 rounded-full px-3.5 py-1.5 text-[11.5px]"
+      >
+        <button
+          type="button"
+          onClick={() => {
+            if (holdDays >= maxHoldDays) onChangeHoldDays(0);
+            setIsPlaying((p) => !p);
           }}
-          onDoubleClick={resetZoom}
-        />
+          aria-label={isPlaying ? 'Pause time' : 'Play time'}
+          className="glass-btn !h-6 !w-6 !p-0"
+        >
+          {isPlaying ? <Pause className="h-3 w-3" /> : <Play className="h-3 w-3" />}
+        </button>
 
-        {/* Compact Curve Legend (Top-Left) */}
-        {viewMode === 'curve' && (
-          <div className="pointer-events-none absolute top-2 left-[74px] flex items-center gap-3 text-[10px] font-mono bg-[#090d14]/80 px-2 py-0.5 rounded border border-slate-800/70">
-            <span className="flex items-center gap-1 text-emerald-400">
-              <span className="inline-block w-3 h-0.5 bg-emerald-400" />
-              Selected ({fmtDaysOffset(daysForward)})
-            </span>
-            <span className="flex items-center gap-1 text-cyan-400">
-              <span className="inline-block w-3 h-0.5 bg-cyan-400" />
-              T+0
-            </span>
-            <span className="flex items-center gap-1 text-amber-400">
-              <span className="inline-block w-3 h-0.5 border-t border-dashed border-amber-400" />
-              Front Exp ({frontDte.toFixed(1)}d)
-            </span>
-            {!optionstratMode && showGhost && (
-              <span className="flex items-center gap-1 text-violet-400">
-                <span className="inline-block w-3 h-0.5 border-t border-dotted border-violet-400" />
-                OptionStrat
-              </span>
-            )}
-          </div>
-        )}
-
-        {/* Floating Crosshair HUD */}
-        {hudInfo && hoverPos && (
-          <div
-            className="pointer-events-none absolute z-20 rounded-md border border-slate-700/80 bg-[#0b111c]/95 px-2.5 py-2 shadow-xl backdrop-blur-sm font-mono text-[11px]"
-            style={{
-              top: Math.max(8, Math.min(size.h - 148, hoverPos.y - 16)),
-              left: hudInfo.flipLeft ? Math.max(72, hoverPos.x - 228) : Math.min(size.w - 222, hoverPos.x + 16),
-              width: 212,
-            }}
+        <div className="flex items-center gap-2">
+          <span className="text-[#A1A9B8]">Time</span>
+          <input
+            type="range"
+            min={0}
+            max={Math.max(1, maxHoldDays)}
+            step={0.5}
+            value={holdDays}
+            onChange={(e) => onChangeHoldDays(parseFloat(e.target.value))}
+            className="w-28 accent-[#60B4FF]"
+          />
+          <button
+            type="button"
+            onClick={() => onChangeHoldDays(bestHoldDays)}
+            className="num text-[#F2F4F8] hover:text-[#2EE59D] cursor-pointer"
+            title="Jump to optimal exit"
           >
-            <div className="flex items-center justify-between border-b border-slate-800 pb-1 mb-1">
-              <span className="font-semibold text-slate-100">
-                {chain.symbol} {hudInfo.cursorSpot.toFixed(hudInfo.cursorSpot >= 1000 ? 1 : 2)}
-              </span>
-              <span className={hudInfo.pctMove >= 0 ? 'text-emerald-400' : 'text-rose-400'}>
-                {hudInfo.pctMove >= 0 ? '+' : ''}
-                {hudInfo.pctMove.toFixed(2)}%
-              </span>
-            </div>
-            <div className="space-y-0.5 text-[10px]">
-              <div className="flex justify-between">
-                <span className="text-slate-400">{fmtDaysOffset(hudInfo.cursorDays)} P&amp;L:</span>
-                <span className={hudInfo.sel.pnl >= 0 ? 'text-emerald-400 font-semibold' : 'text-rose-400 font-semibold'}>
-                  {hudInfo.sel.pnl >= 0 ? '+' : ''}${Math.round(hudInfo.sel.pnl).toLocaleString()} (
-                  {hudInfo.sel.pnlPct >= 0 ? '+' : ''}
-                  {hudInfo.sel.pnlPct.toFixed(1)}%)
-                </span>
-              </div>
-              <div className="flex justify-between">
-                <span className="text-cyan-400/90">T+0 P&amp;L:</span>
-                <span className="text-slate-200">
-                  {hudInfo.t0.pnl >= 0 ? '+' : ''}${Math.round(hudInfo.t0.pnl).toLocaleString()}
-                </span>
-              </div>
-              <div className="flex justify-between">
-                <span className="text-amber-400/90">Front Exp:</span>
-                <span className="text-slate-200">
-                  {hudInfo.exp.pnl >= 0 ? '+' : ''}${Math.round(hudInfo.exp.pnl).toLocaleString()}
-                </span>
-              </div>
-              <div className="grid grid-cols-2 gap-x-2 pt-1 mt-1 border-t border-slate-800/80 text-slate-300">
-                <span>Δ {hudInfo.sel.delta >= 0 ? '+' : ''}{hudInfo.sel.delta.toFixed(1)}</span>
-                <span>Γ {hudInfo.sel.gamma.toFixed(3)}</span>
-                <span>Θ {hudInfo.sel.theta >= 0 ? '+' : ''}{hudInfo.sel.theta.toFixed(1)}/d</span>
-                <span>ν {hudInfo.sel.vega >= 0 ? '+' : ''}{hudInfo.sel.vega.toFixed(1)}</span>
-                <span className="col-span-2 text-cyan-300/90">
-                  Volga {hudInfo.sel.volga >= 0 ? '+' : ''}{hudInfo.sel.volga.toFixed(1)}
-                </span>
-              </div>
-            </div>
-          </div>
-        )}
+            {holdDays.toFixed(1)}d
+          </button>
+        </div>
+
+        <button
+          type="button"
+          onClick={() =>
+            onChangeSigmaMode(sigmaMode === 'cone' ? 'remaining' : 'cone')
+          }
+          className="glass-btn !h-6 !px-2 text-[11px]"
+          title="Toggle Cone vs Remaining σ band"
+        >
+          {sigmaMode === 'cone' ? 'Cone' : 'Rem'}
+        </button>
+
+        <div className="hidden lg:flex items-center gap-1.5">
+          <span className="text-[#A1A9B8]">IV</span>
+          <input
+            type="range"
+            min={-0.15}
+            max={0.15}
+            step={0.005}
+            value={globalIvOffset}
+            onChange={(e) => onChangeGlobalIvOffset(parseFloat(e.target.value))}
+            className="w-16 accent-[#2EE59D]"
+          />
+          <span className="num w-10 text-right text-[#F2F4F8]">
+            {fmtSigned(globalIvOffset * 100, 1, '', '%')}
+          </span>
+        </div>
+
+        <div className="hidden lg:flex items-center gap-1.5">
+          <span className="text-[#A1A9B8]">β</span>
+          <input
+            type="range"
+            min={-2.0}
+            max={0.5}
+            step={0.1}
+            value={betaS}
+            onChange={(e) => onChangeBetaS(parseFloat(e.target.value))}
+            className="w-14 accent-[#F2B84B]"
+          />
+          <span className="num w-8 text-right text-[#F2F4F8]">
+            {betaS.toFixed(1)}
+          </span>
+        </div>
+
+        <button
+          type="button"
+          onClick={() => {
+            onChangeGlobalIvOffset(0);
+            onChangeBetaS(-0.8);
+            onChangeHoldDays(bestHoldDays);
+          }}
+          aria-label="Reset chart parameters"
+          className="text-[#6E7687] hover:text-[#F2F4F8] cursor-pointer"
+        >
+          <RotateCcw className="h-3.5 w-3.5" />
+        </button>
       </div>
     </div>
   );
