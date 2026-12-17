@@ -317,6 +317,21 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
           </button>
         ) : (
           <div className="flex items-center gap-1.5">
+            <span className="num hidden sm:inline-flex items-center gap-1.5 rounded-full border border-white/10 bg-white/[0.05] px-2.5 py-1 text-[11px] text-[#A1A9B8]">
+              <span>W{wave}</span>
+              <span>·</span>
+              <span>
+                {doneWindows}/{totalWindows}
+              </span>
+              <span>·</span>
+              <span className="text-[#2EE59D]">{structuresCount} found</span>
+              {progress?.elapsed_s != null && (
+                <>
+                  <span>·</span>
+                  <span>{progress.elapsed_s.toFixed(0)}s</span>
+                </>
+              )}
+            </span>
             <button
               type="button"
               onClick={isPaused ? onResume : onPause}

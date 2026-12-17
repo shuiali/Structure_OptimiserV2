@@ -495,10 +495,23 @@ class DiscoveryJobManager:
                                 "windows": w_count,
                             },
                         )
+                        self._emit_progress(
+                            job,
+                            current={"window": list(task_obj.window), "hold_days": task_obj.hold_days},
+                            force=True,
+                        )
+                    win_set = set(task_obj.window)
+                    snap_slice = {
+                        **job.snapshot,
+                        "expirations": [
+                            e for e in job.snapshot.get("expirations", [])
+                            if e.get("expiration") in win_set
+                        ],
+                    }
                     fut = loop.run_in_executor(
                         job.executor,
                         worker_solve_window,
-                        job.snapshot,
+                        snap_slice,
                         task_obj.window,
                         task_obj.hold_days,
                         task_obj.wave,
@@ -535,6 +548,12 @@ class DiscoveryJobManager:
                     timeout=0.05,
                     return_when=asyncio.FIRST_COMPLETED,
                 )
+                if not done_futs and (time.monotonic() - job.last_progress_emit) >= 1.0:
+                    first_task = next(iter(in_flight.values()))
+                    self._emit_progress(
+                        job,
+                        current={"window": list(first_task.window), "hold_days": first_task.hold_days},
+                    )
                 for fut in done_futs:
                     task_obj = in_flight.pop(fut)
                     if job.flag.value == 2:
