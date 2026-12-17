@@ -1,105 +1,224 @@
-"""FastAPI server for SPX/Index Options Structure Finder & Pro Payoff Lab."""
+"""FastAPI server for SPX Architect v5 — Pure-MILP Discovery, SSE Streaming & Rust MC Lab."""
 from __future__ import annotations
 
+from importlib.metadata import PackageNotFoundError, version as pkg_version
 import os
-import time
 from pathlib import Path
 from typing import Optional
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, Header, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
+from starlette.concurrency import run_in_threadpool
 
-from backend.feed import fetch_live_tastytrade_chain, generate_synthetic_chain
-from backend.optimizers import scan_structures
+from backend import core_bridge, feed, mc_evolver, montecarlo
+from backend.jobs import DiscoveryJobManager
+from backend.rules import SolverRules
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 FRONTEND_DIST = BASE_DIR / "frontend" / "dist"
 
-app = FastAPI(title="SPX Architect — Options Structure Finder & Payoff Lab", version="1.0.0")
+try:
+    HIGHS_VERSION = pkg_version("highspy")
+except PackageNotFoundError:
+    HIGHS_VERSION = "unknown"
+
+app = FastAPI(title="SPX Architect v5 — Options Structure Discovery & MC Lab", version="5.0.0")
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$",
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
+job_manager = DiscoveryJobManager()
 
-class ScanRequest(BaseModel):
-    symbol: str = Field(default="SPX", min_length=1, max_length=12)
-    source: str = Field(default="synthetic_contango")  # synthetic_contango | synthetic_backwardation | live
-    min_dte: int = Field(default=7, ge=1, le=180)
-    max_dte: int = Field(default=45, ge=2, le=365)
-    hold_days: float = Field(default=7.0, ge=1.0, le=90.0)
-    rv_iv_ratio: float = Field(default=0.80, ge=0.30, le=1.50)
-    beta: float = Field(default=-0.80, ge=-2.0, le=0.0)
-    max_capital: float = Field(default=0.0, ge=0.0)
-    engine: str = Field(default="all")  # all | desk | milp
-    objective: str = Field(default="balanced")  # balanced | buffer | ev_roc | vol_resilient
-    # Optional session-only credentials (never persisted to disk or logged)
+
+class SnapshotRequest(BaseModel):
+    symbol: str = Field(default="SPX", min_length=1, max_length=16)
+    source: str = Field(default="synthetic_contango")
     tt_client_secret: Optional[str] = None
     tt_refresh_token: Optional[str] = None
+    seed: int = 42
+
+
+class DiscoverRequest(BaseModel):
+    snapshot_id: str
+    max_bpr: Optional[float] = Field(default=None, ge=1.0)
+    rules: SolverRules = Field(default_factory=SolverRules)
 
 
 @app.get("/api/health")
 async def health():
     return {
         "status": "ok",
-        "has_env_tt_creds": bool(os.environ.get("TT_CLIENT_SECRET") and os.environ.get("TT_REFRESH_TOKEN")),
+        "has_env_tt_creds": bool(
+            os.environ.get("TT_CLIENT_SECRET") and os.environ.get("TT_REFRESH_TOKEN")
+        ),
+        "core_engine": "rust" if core_bridge.USING_RUST else "numpy",
+        "highs_version": HIGHS_VERSION,
     }
 
 
-@app.post("/api/scan")
-async def api_scan(req: ScanRequest):
-    t0 = time.monotonic()
-    if req.max_dte < req.min_dte:
-        raise HTTPException(status_code=400, detail="max_dte must be >= min_dte")
-
+@app.post("/api/snapshot")
+async def create_snapshot(req: SnapshotRequest):
     src = req.source.lower().strip()
     try:
         if src == "live":
-            chain = await fetch_live_tastytrade_chain(
+            snap = await feed.fetch_live_tastytrade_chain(
                 symbol=req.symbol,
-                min_dte=req.min_dte,
-                max_dte=req.max_dte,
                 client_secret=req.tt_client_secret,
                 refresh_token=req.tt_refresh_token,
             )
-        elif src == "synthetic_backwardation":
-            chain = generate_synthetic_chain(
+        elif src in ("synthetic_contango", "synthetic_backwardation", "synthetic_flat"):
+            snap = await run_in_threadpool(
+                feed.generate_synthetic_chain,
                 symbol=req.symbol,
-                regime="backwardation",
-                min_dte=req.min_dte,
-                max_dte=req.max_dte,
+                regime=src,
+                seed=req.seed,
             )
         else:
-            chain = generate_synthetic_chain(
-                symbol=req.symbol,
-                regime="contango",
-                min_dte=req.min_dte,
-                max_dte=req.max_dte,
-            )
+            raise ValueError(f"Unsupported snapshot source: {req.source}")
+    except feed.SnapshotIncomplete as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    structures = scan_structures(
-        chain=chain,
-        hold_days=req.hold_days,
-        rv_iv_ratio=req.rv_iv_ratio,
-        beta=req.beta,
-        max_capital=req.max_capital,
-        engine=req.engine,
-        objective=req.objective,
-    )
-    elapsed_ms = round((time.monotonic() - t0) * 1000.0, 1)
     return {
-        "chain": chain,
-        "structures": structures,
-        "scan_ms": elapsed_ms,
+        "snapshot_id": snap["snapshot_id"],
+        "symbol": snap["symbol"],
+        "source": snap["source"],
+        "as_of": snap["as_of"],
+        "spot": snap["spot"],
+        "raw_spot": snap["raw_spot"],
+        "spot_anchored": snap["spot_anchored"],
+        "rate": snap["rate"],
+        "rate_source": snap["rate_source"],
+        "n_expirations": len(snap["expirations"]),
+        "n_contracts": sum(len(e["contracts"]) for e in snap["expirations"]),
+        "expirations": [e["expiration"] for e in snap["expirations"]],
+        "clock": snap["clock"],
+        "vol_stats": snap["vol_stats"],
+        "feed_audit": snap["feed_audit"],
     }
+
+
+@app.get("/api/snapshot/{snapshot_id}")
+async def get_snapshot(snapshot_id: str):
+    snap = feed.get_cached_snapshot(snapshot_id)
+    if snap is None:
+        raise HTTPException(status_code=404, detail=f"Snapshot not found: {snapshot_id}")
+    return snap
+
+
+@app.post("/api/discover", status_code=202)
+async def start_discover(req: DiscoverRequest):
+    snap = feed.get_cached_snapshot(req.snapshot_id)
+    if snap is None:
+        raise HTTPException(status_code=404, detail=f"Snapshot not found: {req.snapshot_id}")
+    job_id = job_manager.create_job(snapshot=snap, rules=req.rules, max_bpr=req.max_bpr)
+    return {"job_id": job_id}
+
+
+@app.get("/api/discover/{job_id}/stream")
+async def stream_discover(
+    job_id: str,
+    last_event_id: Optional[str] = Header(default=None, alias="Last-Event-ID"),
+):
+    if job_manager.get_job(job_id) is None:
+        raise HTTPException(status_code=404, detail=f"Job not found: {job_id}")
+    parsed_last_id: Optional[int] = None
+    if last_event_id is not None and last_event_id.strip():
+        try:
+            parsed_last_id = int(last_event_id.strip())
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="Invalid Last-Event-ID") from exc
+
+    return StreamingResponse(
+        job_manager.stream_events(job_id, last_event_id=parsed_last_id),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+@app.post("/api/discover/{job_id}/pause")
+async def pause_discover(job_id: str):
+    try:
+        return await job_manager.pause(job_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=f"Job not found: {job_id}") from exc
+
+
+@app.post("/api/discover/{job_id}/resume")
+async def resume_discover(job_id: str):
+    try:
+        return await job_manager.resume(job_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=f"Job not found: {job_id}") from exc
+
+
+@app.post("/api/discover/{job_id}/stop")
+async def stop_discover(job_id: str):
+    try:
+        return await job_manager.stop(job_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=f"Job not found: {job_id}") from exc
+
+
+@app.post("/api/discover/{job_id}/dig-deeper")
+async def dig_deeper_discover(job_id: str):
+    try:
+        return await job_manager.dig_deeper(job_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=f"Job not found: {job_id}") from exc
+
+
+@app.get("/api/discover/{job_id}/results")
+async def get_discover_results(
+    job_id: str,
+    cursor: Optional[str] = Query(default=None),
+    limit: int = Query(default=50, ge=1, le=500),
+):
+    try:
+        return job_manager.get_results(job_id, cursor=cursor, limit=limit)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=f"Job not found: {job_id}") from exc
+
+
+@app.post("/api/mc/run")
+async def run_mc(req: montecarlo.McRunRequest, stream: int = Query(default=0, ge=0, le=1)):
+    snap = feed.get_cached_snapshot(req.snapshot_id)
+    if snap is None:
+        raise HTTPException(status_code=404, detail=f"Snapshot not found: {req.snapshot_id}")
+
+    if stream == 1:
+        return StreamingResponse(
+            montecarlo.stream_mc_simulation(snap, req),
+            media_type="application/x-ndjson",
+            headers={"Cache-Control": "no-cache"},
+        )
+
+    try:
+        return await run_in_threadpool(montecarlo.run_mc_simulation, snap, req)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/mc/evolve")
+async def evolve_mc(req: mc_evolver.McEvolveRequest):
+    snap = feed.get_cached_snapshot(req.snapshot_id)
+    if snap is None:
+        raise HTTPException(status_code=404, detail=f"Snapshot not found: {req.snapshot_id}")
+    try:
+        return await run_in_threadpool(mc_evolver.evolve_structure_mc, snap, req)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 if FRONTEND_DIST.exists():
@@ -107,7 +226,7 @@ if FRONTEND_DIST.exists():
     if assets_dir.exists():
         app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
 
-    @app.get("/{full_path:path}")
+    @app.api_route("/{full_path:path}", methods=["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD"])
     async def serve_spa(full_path: str):
         if full_path.startswith("api/"):
             raise HTTPException(status_code=404, detail="API endpoint not found")
