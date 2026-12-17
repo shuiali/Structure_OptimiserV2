@@ -25,6 +25,7 @@ MAX_REL_SPREAD = 0.35
 MIN_ABS_SPREAD_ALLOW = 0.10
 MIN_OI = 5
 STREAM_CHUNK_SIZE = 500
+STREAM_CHUNK_DELAY_S = 1.0
 STREAM_HARD_TIMEOUT_S = 25.0
 STREAM_IDLE_DONE_S = 2.0
 MIN_COVERAGE_PCT = 90.0
@@ -454,11 +455,21 @@ async def collect_dxlink_quotes(
 
     async def _subscribe_and_collect(syms: Sequence[str], deadline: float) -> None:
         for i in range(0, len(syms), STREAM_CHUNK_SIZE):
+            if i > 0:
+                await asyncio.sleep(STREAM_CHUNK_DELAY_S)
             chunk = list(syms[i : i + STREAM_CHUNK_SIZE])
             await streamer.subscribe(Quote, chunk)
 
         last_rx = time.monotonic()
-        async for q in streamer.listen(Quote):
+        it = streamer.listen(Quote).__aiter__()
+        while True:
+            rem = deadline - time.monotonic()
+            if rem <= 0.0:
+                break
+            try:
+                q = await asyncio.wait_for(it.__anext__(), timeout=min(idle_done_s, rem))
+            except (asyncio.TimeoutError, StopAsyncIteration):
+                break
             sym = getattr(q, "event_symbol", None)
             if sym in target_set:
                 bid = float(getattr(q, "bid_price", 0.0) or 0.0)
@@ -470,7 +481,7 @@ async def collect_dxlink_quotes(
             now = time.monotonic()
             if len(quotes) >= expected:
                 break
-            if cov >= 98.0 and (now - last_rx) >= idle_done_s:
+            if cov >= MIN_COVERAGE_PCT and (now - last_rx) >= idle_done_s:
                 break
             if now >= deadline:
                 break
@@ -571,7 +582,7 @@ async def fetch_live_tastytrade_chain(
                     [raw_spot],
                     [is_call],
                 )[1][0]
-                if 0.02 <= abs(float(approx_df)) <= 0.92:
+                if 0.04 <= abs(float(approx_df)) <= 0.88:
                     ssym = opt.streamer_symbol
                     streamer_syms.append(ssym)
                     meta_by_sym[ssym] = {
@@ -597,15 +608,21 @@ async def fetch_live_tastytrade_chain(
             await streamer.subscribe_candle([candle_sym], "1d", from_time)
             t_c_end = time.monotonic() + 3.0
             seen_dates: Dict[str, float] = {}
-            async for cd in streamer.listen(Candle):
+            c_it = streamer.listen(Candle).__aiter__()
+            while True:
+                rem = t_c_end - time.monotonic()
+                if rem <= 0.0:
+                    break
+                try:
+                    cd = await asyncio.wait_for(c_it.__anext__(), timeout=min(1.0, rem))
+                except (asyncio.TimeoutError, StopAsyncIteration):
+                    break
                 if getattr(cd, "event_symbol", "") == candle_sym:
                     c_px = float(getattr(cd, "close", 0.0) or 0.0)
                     c_ts = getattr(cd, "time", None)
                     if c_px > 0.0 and c_ts is not None:
                         d_iso = datetime.fromtimestamp(c_ts / 1000.0, tz=clock.ET).date().isoformat()
                         seen_dates[d_iso] = c_px
-                if time.monotonic() > t_c_end:
-                    break
             dxlink_closes = sorted(seen_dates.items())
         except Exception:
             dxlink_closes = []
