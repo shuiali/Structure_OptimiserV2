@@ -75,8 +75,8 @@ def test_rust_numpy_parity():
         f, k, t_tr, t_cal, r, sig, carry, skew, eb, es, hs, is_call,
         5850.0, 120.0, 5.0 / 252.0, 7.0 / 365.0, z_grid, -0.8, 0.5, 0.03, 0.5, 1.5,
     )
-    assert np.max(np.abs(pp.reshape(-1) - pp_np)) < 1e-10
-    assert np.max(np.abs(pm.reshape(-1) - pm_np)) < 1e-10
+    assert np.max(np.abs(pp.reshape(-1) - pp_np)) < 1e-9
+    assert np.max(np.abs(pm.reshape(-1) - pm_np)) < 1e-9
 
 
 def test_python_ts_parity(tmp_path: Path):

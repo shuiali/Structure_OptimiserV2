@@ -20,6 +20,25 @@ from backend.rules import SolverRules
 BASE_DIR = Path(__file__).resolve().parent.parent
 FRONTEND_DIST = BASE_DIR / "frontend" / "dist"
 
+
+def _load_dotenv() -> None:
+    env_path = BASE_DIR / ".env"
+    if not env_path.is_file():
+        return
+    try:
+        from dotenv import load_dotenv
+        load_dotenv(env_path, override=False)
+    except ImportError:
+        for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
+
+
+_load_dotenv()
+
 try:
     HIGHS_VERSION = pkg_version("highspy")
 except PackageNotFoundError:
@@ -39,7 +58,7 @@ job_manager = DiscoveryJobManager()
 
 class SnapshotRequest(BaseModel):
     symbol: str = Field(default="SPX", min_length=1, max_length=16)
-    source: str = Field(default="synthetic_contango")
+    source: str = Field(default="live")
     tt_client_secret: Optional[str] = None
     tt_refresh_token: Optional[str] = None
     seed: int = 42
@@ -74,6 +93,10 @@ async def create_snapshot(req: SnapshotRequest):
                 refresh_token=req.tt_refresh_token,
             )
         elif src in ("synthetic_contango", "synthetic_backwardation", "synthetic_flat"):
+            if os.environ.get("ALLOW_SYNTHETIC_SNAPSHOT") != "1":
+                raise ValueError(
+                    "Synthetic snapshots are disabled; only live Tastytrade quotes are allowed."
+                )
             snap = await run_in_threadpool(
                 feed.generate_synthetic_chain,
                 symbol=req.symbol,

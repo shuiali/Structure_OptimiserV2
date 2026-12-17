@@ -15,6 +15,22 @@ FRONTEND = ROOT / "frontend"
 DIST = FRONTEND / "dist"
 
 
+def load_env_file() -> None:
+    env_path = ROOT / ".env"
+    if not env_path.is_file():
+        return
+    try:
+        from dotenv import load_dotenv
+        load_dotenv(env_path, override=False)
+    except ImportError:
+        for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
+
+
 def ensure_frontend_built() -> None:
     if DIST.exists() and (DIST / "index.html").exists():
         return
@@ -28,6 +44,7 @@ def ensure_frontend_built() -> None:
 
 
 def main() -> None:
+    load_env_file()
     ensure_frontend_built()
     port = int(os.environ.get("PORT", "8000"))
     host = os.environ.get("HOST", "127.0.0.1")

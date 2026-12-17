@@ -4,10 +4,13 @@ from __future__ import annotations
 import asyncio
 from contextlib import asynccontextmanager
 import json
+import os
 from pathlib import Path
 import socket
 import time
 from typing import Any, AsyncIterator, Dict, List, Optional, Tuple
+
+os.environ["ALLOW_SYNTHETIC_SNAPSHOT"] = "1"
 
 import httpx
 import pytest
