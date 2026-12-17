@@ -108,7 +108,11 @@ async def create_snapshot(req: SnapshotRequest):
     except feed.SnapshotIncomplete as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     except Exception as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        msg = str(exc)
+        if hasattr(exc, "exceptions") and getattr(exc, "exceptions", None):
+            inner = exc.exceptions[0]
+            msg = str(inner.exceptions[0]) if hasattr(inner, "exceptions") and inner.exceptions else str(inner)
+        raise HTTPException(status_code=400, detail=msg) from exc
 
     return {
         "snapshot_id": snap["snapshot_id"],

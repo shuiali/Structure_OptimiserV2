@@ -24,8 +24,8 @@ DELTA_MAX = 0.85
 MAX_REL_SPREAD = 0.35
 MIN_ABS_SPREAD_ALLOW = 0.10
 MIN_OI = 5
-STREAM_CHUNK_SIZE = 500
-STREAM_CHUNK_DELAY_S = 1.0
+STREAM_CHUNK_SIZE = 1000
+STREAM_CHUNK_DELAY_S = 0.6
 STREAM_HARD_TIMEOUT_S = 25.0
 STREAM_IDLE_DONE_S = 2.0
 MIN_COVERAGE_PCT = 90.0
@@ -557,31 +557,49 @@ async def fetch_live_tastytrade_chain(
         if raw_spot <= 0.0:
             raise ValueError(f"Could not obtain live spot quote for {sym}")
 
-        # 2. First-pass strike filter using approximate delta [0.05, 0.85]
-        streamer_syms: List[str] = []
-        meta_by_sym: Dict[str, dict] = {}
+        # 2. Vectorized first-pass strike filter using approximate delta [0.04, 0.88]
+        cand_opts: List[Tuple[date, Any, str, Any, float, float, float, bool]] = []
+        cand_f: List[float] = []
+        cand_k: List[float] = []
+        cand_ttr: List[float] = []
+        cand_tcal: List[float] = []
+        cand_iv: List[float] = []
+        cand_s: List[float] = []
+        cand_call: List[bool] = []
+
         for exp_d, opts in eligible:
+            if not opts:
+                continue
+            first_opt = opts[0]
+            root0 = getattr(first_opt, "root_symbol", sym) or sym
+            stype0 = getattr(first_opt, "settlement_type", None)
+            exp_ts0 = clock.expiry_timestamp_et(exp_d, root0, stype0)
+            t_tr0 = clock.tau_trading(as_of_et, exp_ts0)
+            t_cal0 = clock.tau_calendar(as_of_et, exp_ts0)
+            if t_tr0 <= 1e-4:
+                continue
+            fwd0 = raw_spot * math.exp(rate * t_cal0)
             for opt in opts:
                 k_f = float(opt.strike_price)
                 is_call = str(opt.option_type).upper().startswith("C")
-                root = getattr(opt, "root_symbol", sym) or sym
-                stype = getattr(opt, "settlement_type", None)
-                exp_ts = clock.expiry_timestamp_et(exp_d, root, stype)
-                t_tr = clock.tau_trading(as_of_et, exp_ts)
-                t_cal = clock.tau_calendar(as_of_et, exp_ts)
-                if t_tr <= 1e-4:
-                    continue
-                # Rough first-pass delta screen at 22% vol to avoid subscribing deep-garbage strikes
-                approx_df = core_bridge.black76_batch(
-                    [raw_spot * math.exp(rate * t_cal)],
-                    [k_f],
-                    [t_tr],
-                    [t_cal],
-                    rate,
-                    [0.22],
-                    [raw_spot],
-                    [is_call],
-                )[1][0]
+                cand_opts.append((exp_d, opt, root0, stype0, t_tr0, t_cal0, k_f, is_call))
+                cand_f.append(fwd0)
+                cand_k.append(k_f)
+                cand_ttr.append(t_tr0)
+                cand_tcal.append(t_cal0)
+                cand_iv.append(0.22)
+                cand_s.append(raw_spot)
+                cand_call.append(is_call)
+
+        streamer_syms: List[str] = []
+        meta_by_sym: Dict[str, dict] = {}
+        if cand_opts:
+            approx_dfs = core_bridge.black76_batch(
+                cand_f, cand_k, cand_ttr, cand_tcal, rate, cand_iv, cand_s, cand_call
+            )[1]
+            for (exp_d, opt, root, stype, t_tr, t_cal, k_f, is_call), approx_df in zip(
+                cand_opts, approx_dfs
+            ):
                 if 0.04 <= abs(float(approx_df)) <= 0.88:
                     ssym = opt.streamer_symbol
                     streamer_syms.append(ssym)
