@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import inspect
 import json
 import math
 import os
@@ -510,7 +511,12 @@ async def fetch_live_tastytrade_chain(
     sym = symbol.upper().strip()
     as_of_et, market_open = clock.anchor_market_clock()
     sess = Session(c_secret, r_token)
-    chain_map = await asyncio.to_thread(get_option_chain, sess, sym)
+    if inspect.iscoroutinefunction(get_option_chain):
+        chain_map = await get_option_chain(sess, sym)
+    else:
+        chain_map = await asyncio.to_thread(get_option_chain, sess, sym)
+        if inspect.isawaitable(chain_map):
+            chain_map = await chain_map
 
     # Filter expirations in [min_dte, max_dte] calendar days
     d0 = as_of_et.date()
