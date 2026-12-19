@@ -149,15 +149,15 @@ export const DEFAULT_SOLVER_RULES: SolverRules = {
   qty_ub: 3,
   min_legs: 2,
   max_legs: 12,
-  plateau_sd: 1.8,
+  plateau_sd: 1.3,
   plateau_target_sd: 2.0,
   plateau_eps_bpr: 0.005,
   core_eps_bpr: 0.0,
   bpr_min: 250.0,
   bpr_ub: 60000.0,
   bpr_model: 'conservative',
-  phi_entry: 0.75,
-  phi_exit: 0.5,
+  phi_entry: 0.25,
+  phi_exit: 0.25,
   fee_per_side: 1.5,
   velocity_on: false,
   rho_min: 0.12,
@@ -225,6 +225,11 @@ export interface StructurePayload {
     tail_2p5_down: number;
     tail_2p5_up: number;
     j: number;
+    ev_usd?: number;
+    ev_roc_pct?: number;
+    win_prob_pct?: number;
+    atm_pnl_vol_down?: number;
+    atm_pnl_vol_up?: number;
     greeks: {
       delta: number;
       gamma: number;

@@ -4,7 +4,7 @@ import type { StructurePayload } from '../types/terminal';
 import { SegmentedPill } from './SegmentedPill';
 
 export type RailFilter = 'all' | 'strict' | 'starred';
-export type RailSort = 'j' | 'ret_on_bpr_pct' | 'bpr_asc' | 'plateau' | 'theta_bpr';
+export type RailSort = 'j' | 'ev_roc_pct' | 'win_prob_pct' | 'ret_on_bpr_pct' | 'bpr_asc' | 'plateau' | 'theta_bpr';
 
 interface DiscoveryRailProps {
   structures: StructurePayload[];
@@ -71,6 +71,8 @@ export const DiscoveryRail: React.FC<DiscoveryRailProps> = ({
         : structures;
 
     const sorted = [...base].sort((a, b) => {
+      if (sortBy === 'ev_roc_pct') return (b.metrics.ev_roc_pct ?? -999) - (a.metrics.ev_roc_pct ?? -999);
+      if (sortBy === 'win_prob_pct') return (b.metrics.win_prob_pct ?? -1) - (a.metrics.win_prob_pct ?? -1);
       if (sortBy === 'ret_on_bpr_pct') return b.metrics.ret_on_bpr_pct - a.metrics.ret_on_bpr_pct;
       if (sortBy === 'bpr_asc') return a.metrics.bpr - b.metrics.bpr;
       if (sortBy === 'plateau') {
@@ -178,6 +180,8 @@ export const DiscoveryRail: React.FC<DiscoveryRailProps> = ({
           className="h-6 rounded-full border border-white/10 bg-white/[0.05] px-2 text-[11px] text-[#A1A9B8]"
         >
           <option value="j" className="bg-[#121419]">Score</option>
+          <option value="ev_roc_pct" className="bg-[#121419]">EV / BPR</option>
+          <option value="win_prob_pct" className="bg-[#121419]">Win rate</option>
           <option value="ret_on_bpr_pct" className="bg-[#121419]">Return on BPR</option>
           <option value="bpr_asc" className="bg-[#121419]">BPR low→high</option>
           <option value="plateau" className="bg-[#121419]">Plateau</option>
@@ -315,6 +319,9 @@ export const DiscoveryRail: React.FC<DiscoveryRailProps> = ({
                         BPR ${Math.round(item.metrics.bpr).toLocaleString('en-US')}
                       </span>
                       <span className="num text-[#F2B84B]">±{minPlateau.toFixed(1)}σ</span>
+                      {typeof item.metrics.win_prob_pct === 'number' && (
+                        <span className="num text-[#60B4FF]">{Math.round(item.metrics.win_prob_pct)}%W</span>
+                      )}
                       {(item.relaxations ?? []).length > 0 && (
                         <span
                           title={(item.relaxations ?? [])

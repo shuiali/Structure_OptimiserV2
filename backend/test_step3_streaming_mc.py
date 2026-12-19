@@ -422,7 +422,7 @@ async def test_live_job_full_chain_default_rules_and_schema():
     from backend import bpr as bpr_mod, feed
 
     async with _live_server() as base_url:
-        async with httpx.AsyncClient(base_url=base_url, timeout=180.0) as client:
+        async with httpx.AsyncClient(base_url=base_url, timeout=60.0) as client:
             snap_resp = await client.post(
                 "/api/snapshot",
                 json={"symbol": "SPX", "source": "synthetic_backwardation", "seed": 42},
@@ -432,16 +432,15 @@ async def test_live_job_full_chain_default_rules_and_schema():
             snap = feed.get_cached_snapshot(snap_id)
             assert snap is not None
 
+            t0 = time.monotonic()
             disc = await client.post(
                 "/api/discover",
                 json={
                     "snapshot_id": snap_id,
                     "rules": {
                         "workers": 4,
-                        "include_triples": False,
+                        "include_triples": True,
                         "allow_relaxation": True,
-                        "node_limit": 100,
-                        "fast_first_pass_nodes": 50,
                     },
                 },
             )
@@ -449,10 +448,8 @@ async def test_live_job_full_chain_default_rules_and_schema():
             job_id = disc.json()["job_id"]
 
             plan_evt: Optional[Dict[str, Any]] = None
-            relax_levels: List[str] = []
-            wave_started = False
             structs: List[Dict[str, Any]] = []
-            max_nodes_seen = 0
+            first_struct_s: Optional[float] = None
             async with client.stream("GET", f"/api/discover/{job_id}/stream") as resp:
                 buf = ""
                 async for chunk in resp.aiter_text():
@@ -465,50 +462,51 @@ async def test_live_job_full_chain_default_rules_and_schema():
                         _, evt_name, payload = parsed
                         if evt_name == "plan":
                             plan_evt = payload
-                        elif evt_name == "relaxation":
-                            relax_levels.append(str(payload.get("level")))
-                        elif evt_name == "wave_start":
-                            wave_started = True
-                        elif evt_name == "progress":
-                            max_nodes_seen = max(max_nodes_seen, int(payload.get("nodes", 0)))
                         elif evt_name == "structure":
+                            if first_struct_s is None:
+                                first_struct_s = time.monotonic() - t0
                             structs.append(payload)
                         elif evt_name == "done":
                             break
-                    if structs or (wave_started and max_nodes_seen > 0) or (plan_evt and "event: done" in buf):
+                    if len(structs) >= 3 or (plan_evt and "event: done" in buf):
                         break
 
             await client.post(f"/api/discover/{job_id}/stop")
             assert plan_evt is not None
             assert isinstance(plan_evt["lp_feasible"], int)
-            assert isinstance(plan_evt["lp_infeasible"], int)
-            assert plan_evt["lp_feasible"] == 0  # strict default on full synth chain truthfully reported as 0 LP-feasible
-            assert plan_evt["lp_infeasible"] > 0
-            assert len(relax_levels) >= 1
-            assert wave_started is True
-            assert max_nodes_seen > 0 or len(structs) > 0
+            assert plan_evt["lp_feasible"] > 0
+            assert len(structs) >= 1
+            assert first_struct_s is not None and first_struct_s < 5.0, f"First structure took {first_struct_s:.2f}s"
 
-            if structs:
-                s = structs[0]
-                assert isinstance(s["feasible_holds"], list)
-                assert all(isinstance(h, int) for h in s["feasible_holds"])
-                assert s["proof"] in ("optimal", "gap", "node_limit")
-                assert isinstance(s["relaxations"], list)
-                assert "ret_on_bpr_pct" in s["metrics"]
-                assert "theta_per_day" in s["metrics"]
-                assert "theta_over_bpr_pct" in s["metrics"]
-                assert "greeks" in s["metrics"]
-                # Independent BPR check
-                exp_map = {e["expiration"]: e for e in snap["expirations"]}
-                w_contracts = [c for w_e in s["window"] for c in exp_map[w_e]["contracts"]]
-                bpr_mats = bpr_mod.bpr_row_coefficients(
-                    w_contracts, s["window"][0], snap["spot"], snap["rate"], 0.75, 0.50, 1.50
-                )
-                qmap = {(l["expiration"], l["option_type"], round(float(l["strike"]), 4)): int(l["qty"]) for l in s["legs"]}
-                qp = [max(0, qmap.get((c["expiration"], c["option_type"], round(float(c["strike"]), 4)), 0)) for c in w_contracts]
-                qm = [max(0, -qmap.get((c["expiration"], c["option_type"], round(float(c["strike"]), 4)), 0)) for c in w_contracts]
-                indep_bpr = bpr_mod.evaluate_bpr(qp, qm, bpr_mats, model="conservative", bpr_min=250.0).bpr
-                assert abs(indep_bpr - float(s["metrics"]["bpr"])) <= 0.05
+            s = structs[0]
+            assert isinstance(s["feasible_holds"], list)
+            assert all(isinstance(h, int) for h in s["feasible_holds"])
+            assert s["proof"] in ("optimal", "gap", "node_limit")
+            assert isinstance(s["relaxations"], list)
+            m = s["metrics"]
+            assert "ret_on_bpr_pct" in m
+            assert "theta_per_day" in m
+            assert "theta_over_bpr_pct" in m
+            assert "greeks" in m
+            assert m["ev_usd"] > 0.0
+            assert m["win_prob_pct"] >= 65.0
+            assert m["plateau_sd"]["down"] >= 0.75
+            assert m["plateau_sd"]["up"] >= 0.75
+            assert m["p_atm"] > 0.0
+            assert m["atm_pnl_vol_down"] > 0.0
+            assert m["atm_pnl_vol_up"] > 0.0
+
+            # Independent BPR check (default realistic slippage 0.25 / 0.25 / $1.50)
+            exp_map = {e["expiration"]: e for e in snap["expirations"]}
+            w_contracts = [c for w_e in s["window"] for c in exp_map[w_e]["contracts"]]
+            bpr_mats = bpr_mod.bpr_row_coefficients(
+                w_contracts, s["window"][0], snap["spot"], snap["rate"], 0.25, 0.25, 1.50
+            )
+            qmap = {(l["expiration"], l["option_type"], round(float(l["strike"]), 4)): int(l["qty"]) for l in s["legs"]}
+            qp = [max(0, qmap.get((c["expiration"], c["option_type"], round(float(c["strike"]), 4)), 0)) for c in w_contracts]
+            qm = [max(0, -qmap.get((c["expiration"], c["option_type"], round(float(c["strike"]), 4)), 0)) for c in w_contracts]
+            indep_bpr = bpr_mod.evaluate_bpr(qp, qm, bpr_mats, model="conservative", bpr_min=250.0).bpr
+            assert abs(indep_bpr - float(m["bpr"])) <= 0.05
 
 
 @pytest.mark.asyncio

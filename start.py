@@ -8,11 +8,24 @@ import subprocess
 import sys
 from pathlib import Path
 
-import uvicorn
-
 ROOT = Path(__file__).resolve().parent
 FRONTEND = ROOT / "frontend"
 DIST = FRONTEND / "dist"
+
+
+def _maybe_reexec_venv() -> None:
+    if os.environ.get("SPX_VENV_REEXEC") == "1":
+        return
+    venv_dir = ROOT / ".venv"
+    venv_python = venv_dir / "bin" / "python"
+    if venv_python.is_file() and Path(sys.prefix).resolve() != venv_dir.resolve():
+        os.environ["SPX_VENV_REEXEC"] = "1"
+        os.execv(str(venv_python), [str(venv_python), str(Path(__file__).resolve()), *sys.argv[1:]])
+
+
+_maybe_reexec_venv()
+
+import uvicorn
 
 
 def load_env_file() -> None:

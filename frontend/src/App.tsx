@@ -252,9 +252,27 @@ export function App() {
 
   const liveBpr = useMemo(() => {
     if (evalLegs.length === 0) return selectedStructure?.metrics.bpr ?? 2500;
-    const e1 = evalLegs[0]?.expiration ?? '';
+    const activeExps = evalLegs
+      .filter((l) => l.enabled !== false && l.qty !== 0)
+      .map((l) => l.expiration)
+      .sort();
+    const e1 = activeExps[0] ?? '';
     return evaluateStructureBpr(evalLegs, spot, rate, e1);
   }, [evalLegs, rate, selectedStructure?.metrics.bpr, spot]);
+
+  const liveNetDebit = useMemo(() => {
+    let debit = 0;
+    for (const l of evalLegs) {
+      if (l.enabled === false || l.qty === 0) continue;
+      const hs = 0.5 * Math.max(0, l.ask - l.bid);
+      if (l.qty > 0) {
+        debit += l.qty * (100 * (l.mid + 0.25 * hs) + 1.5);
+      } else {
+        debit -= -l.qty * (100 * (l.mid - 0.25 * hs) - 1.5);
+      }
+    }
+    return debit;
+  }, [evalLegs]);
 
   const pointEval = useMemo(
     () =>
@@ -268,7 +286,7 @@ export function App() {
         expAtmIv,
         pricingMode,
         betaS,
-        0.5,
+        0.0,
         globalIvOffset
       ),
     [betaS, evalLegs, expAtmIv, expTTr, globalIvOffset, holdDays, pricingMode, rate, spot]
@@ -501,8 +519,8 @@ export function App() {
                 <div className="col-span-5 min-h-0 flex flex-col">
                   <TelemetryStrip
                     bpr={liveBpr}
-                    netDebit={selectedStructure?.metrics.net_debit ?? 0}
-                    peakPnl={selectedStructure?.metrics.p_atm ?? pointEval.pnl_usd}
+                    netDebit={evalLegs.length > 0 ? liveNetDebit : (selectedStructure?.metrics.net_debit ?? 0)}
+                    peakPnl={evalLegs.length > 0 ? pointEval.pnl_usd : (selectedStructure?.metrics.p_atm ?? pointEval.pnl_usd)}
                     slippageUsd={selectedStructure?.metrics.slippage_drag_usd ?? 0}
                     slippagePct={selectedStructure?.metrics.slippage_drag_pct ?? 0}
                     plateauSd={selectedStructure?.metrics.plateau_sd ?? null}

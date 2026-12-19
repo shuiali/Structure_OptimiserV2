@@ -308,10 +308,10 @@ export function evaluatePositionAtPoint(
   expAtmIv: number[],
   mode: PricingMode = 'realistic',
   betaS = -0.8,
-  eta = 0.5,
+  eta = 0.0,
   globalIvOffset = 0.0,
-  phiEntry = PHI_MILP_ENTRY,
-  phiExit = PHI_MILP_EXIT,
+  phiEntry = PHI_UI,
+  phiExit = PHI_UI,
   feePerSide = FEE_PER_CONTRACT_SIDE,
 ): PointEvaluation {
   const isOptStrat = mode === 'optionstrat';
@@ -322,7 +322,7 @@ export function evaluatePositionAtPoint(
   const effEta = isOptStrat ? 0.0 : eta;
 
   const tauHTr = Math.max(0.0, hDays) / TRADING_DAYS_PER_YEAR;
-  const tauHCal = Math.max(0.0, hDays) / CALENDAR_DAYS_PER_YEAR;
+  const tauHCal = tauHTr;
   const lMove = Math.log(Math.max(spotQuery, 1e-9) / Math.max(s0, 1e-9));
 
   let pnlUsd = 0.0;
@@ -390,8 +390,8 @@ export function evaluateStructureBpr(
   rate: number,
   e1Expiration: string,
   model: 'conservative' | 'regt_intrinsic' = 'conservative',
-  phiEntry = PHI_MILP_ENTRY,
-  phiExit = PHI_MILP_EXIT,
+  phiEntry = PHI_UI,
+  phiExit = PHI_UI,
   feePerSide = FEE_PER_CONTRACT_SIDE,
   bprMin = 250.0,
 ): number {

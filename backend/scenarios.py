@@ -13,7 +13,7 @@ from backend import clock, core_bridge, pricing
 from backend.rules import SolverRules
 
 BETA_S = -0.8
-ETA_STICKY = 0.5
+ETA_STICKY = 0.0
 
 VOL_FLAT = 0
 VOL_CORR = 1

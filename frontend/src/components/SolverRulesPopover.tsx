@@ -47,7 +47,7 @@ export const SolverRulesPopover: React.FC<SolverRulesPopoverProps> = ({
           <input
             id="plateau-sd-slider"
             type="range"
-            min={1.2}
+            min={1.0}
             max={2.2}
             step={0.1}
             value={rules.plateau_sd}

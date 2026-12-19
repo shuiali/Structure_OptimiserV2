@@ -16,7 +16,7 @@ class SolverRules(BaseModel):
     max_legs: int = Field(default=12, ge=1, le=12)
 
     # Plateau & core thresholds
-    plateau_sd: float = Field(default=1.8, ge=0.1, le=4.0)
+    plateau_sd: float = Field(default=1.3, ge=0.1, le=4.0)
     plateau_target_sd: float = Field(default=2.0, ge=0.1, le=4.0)
     plateau_eps_bpr: float = Field(default=0.005, ge=-1.0, le=1.0)
     core_eps_bpr: float = Field(default=0.0, ge=-1.0, le=1.0)
@@ -27,8 +27,8 @@ class SolverRules(BaseModel):
     bpr_model: Literal["conservative", "regt_intrinsic"] = "conservative"
 
     # Execution slippage & fees
-    phi_entry: float = Field(default=0.75, ge=0.0, le=1.0)
-    phi_exit: float = Field(default=0.50, ge=0.0, le=1.0)
+    phi_entry: float = Field(default=0.25, ge=0.0, le=1.0)
+    phi_exit: float = Field(default=0.25, ge=0.0, le=1.0)
     fee_per_side: float = Field(default=1.50, ge=0.0)
 
     # Optional velocity & front-theta toggles (OFF by default)
