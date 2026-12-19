@@ -34,7 +34,13 @@ export interface FeedAudit {
   raw_contracts?: number;
   eligible_contracts?: number;
   coverage_pct: number;
-  dropped_liquidity: Record<string, number>;
+  expected_contracts?: number;
+  received_contracts?: number;
+  missing_contracts?: number;
+  coverage_by_expiration?: Record<string, number>;
+  coverage_by_type?: Record<string, number>;
+  strike_range_by_expiration?: Record<string, [number, number]>;
+  dropped_liquidity: number | Record<string, number>;
   dropped_delta?: number;
   convexity_removed: number;
   spot_anchored?: boolean;
@@ -113,7 +119,7 @@ export interface SolverRules {
   core_eps_bpr: number;
   bpr_min: number;
   bpr_ub: number;
-  bpr_model: 'conservative';
+  bpr_model: 'conservative' | 'regt_intrinsic';
   phi_entry: number;
   phi_exit: number;
   fee_per_side: number;
@@ -136,7 +142,7 @@ export interface SolverRules {
   min_score: number;
   seed: number;
   include_triples: boolean;
-  triples_anchor_mode: 'smart_weekly_monthly';
+  triples_anchor_mode: 'smart_weekly_monthly' | 'all_expirations';
 }
 
 export const DEFAULT_SOLVER_RULES: SolverRules = {
@@ -166,7 +172,7 @@ export const DEFAULT_SOLVER_RULES: SolverRules = {
   obj_omega_tiebreak: 15.0,
   primitive_only: true,
   allow_relaxation: true,
-  node_limit: 200000,
+  node_limit: 2000,
   mip_rel_gap: 0.0001,
   mip_abs_gap: 1e-6,
   min_score: 0.0,

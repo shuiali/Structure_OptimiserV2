@@ -5,7 +5,7 @@ import math
 from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -145,15 +145,16 @@ def contract_key(c: dict) -> Tuple[str, str, float]:
     return (str(c["expiration"]), str(c["option_type"]), round(float(c["strike"]), 4))
 
 
-def get_or_build_scenarios(
+def _scenario_cache_key(
     snapshot: dict,
     e1_iso: str,
     h_days: int,
     rules: SolverRules,
-) -> ScenarioMatrixCacheEntry:
-    """Return cached (snapshot_id, E1_iso, h_days) scenario matrices or build them."""
-    cache_key = (
+) -> Tuple:
+    exp_fingerprint = tuple(sorted(str(e["expiration"]) for e in snapshot["expirations"]))
+    return (
         str(snapshot["snapshot_id"]),
+        exp_fingerprint,
         str(e1_iso),
         int(h_days),
         _r4(rules.plateau_sd),
@@ -162,6 +163,16 @@ def get_or_build_scenarios(
         round(float(rules.phi_exit), 6),
         round(float(rules.fee_per_side), 6),
     )
+
+
+def get_or_build_scenarios(
+    snapshot: dict,
+    e1_iso: str,
+    h_days: int,
+    rules: SolverRules,
+) -> ScenarioMatrixCacheEntry:
+    """Return cached (snapshot_id, exp_fingerprint, E1_iso, h_days) scenario matrices or build them."""
+    cache_key = _scenario_cache_key(snapshot, e1_iso, h_days, rules)
     cached = _SCENARIO_CACHE.get(cache_key)
     if cached is not None:
         _SCENARIO_CACHE.move_to_end(cache_key)
@@ -298,6 +309,13 @@ def slice_window_scenarios(
     """Slice contracts, pi_plus, pi_minus, and iv0_h for an expiration window W."""
     exp_set = set(window_exps)
     indices = [i for i, c in enumerate(entry.contracts) if c["expiration"] in exp_set]
+    present_exps = {entry.contracts[i]["expiration"] for i in indices}
+    missing = sorted(exp_set - present_exps)
+    if missing:
+        raise ValueError(
+            f"Window expirations missing from scenario cache for E1={entry.e1_iso}, "
+            f"h={entry.h_days}: {missing}"
+        )
     idx_arr = np.asarray(indices, dtype=np.int32)
     w_contracts = [entry.contracts[i] for i in indices]
     return (
@@ -311,28 +329,124 @@ def slice_window_scenarios(
 def export_scenario_memmap(
     entry: ScenarioMatrixCacheEntry,
     directory: str | Path,
-) -> Dict[str, str]:
+) -> Dict[str, Any]:
     """Export scenario arrays as read-only .npy files for zero-pickle worker memmap reads."""
     out_dir = Path(directory)
     out_dir.mkdir(parents=True, exist_ok=True)
-    stem = f"scen_{entry.snapshot_id}_{entry.e1_iso}_{entry.h_days}"
+    stem = (
+        f"scen_{entry.snapshot_id}_{entry.e1_iso}_{entry.h_days}"
+        f"_{len(entry.layout.z_grid)}_{len(entry.contracts)}"
+    )
     p_plus = out_dir / f"{stem}_pi_plus.npy"
     p_minus = out_dir / f"{stem}_pi_minus.npy"
     p_z = out_dir / f"{stem}_z_grid.npy"
-    np.save(p_plus, entry.pi_plus)
-    np.save(p_minus, entry.pi_minus)
-    np.save(p_z, entry.layout.z_grid)
+    p_iv0 = out_dir / f"{stem}_iv0_h.npy"
+    if not p_plus.exists():
+        np.save(p_plus, entry.pi_plus)
+    if not p_minus.exists():
+        np.save(p_minus, entry.pi_minus)
+    if not p_z.exists():
+        np.save(p_z, entry.layout.z_grid)
+    if not p_iv0.exists():
+        np.save(p_iv0, entry.iv0_h)
     return {
         "pi_plus_path": str(p_plus),
         "pi_minus_path": str(p_minus),
         "z_grid_path": str(p_z),
+        "iv0_h_path": str(p_iv0),
+        "snapshot_id": str(entry.snapshot_id),
+        "e1_iso": str(entry.e1_iso),
+        "h_days": int(entry.h_days),
+        "s0": float(entry.s0),
+        "rate": float(entry.rate),
+        "iv_atm_e1": float(entry.iv_atm_e1),
+        "sigma_h": float(entry.sigma_h),
+        "tau_h_tr": float(entry.tau_h_tr),
+        "tau_h_cal": float(entry.tau_h_cal),
+        "delta_v": float(entry.delta_v),
     }
 
 
-def load_scenario_memmap(paths: Dict[str, str]) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+def load_scenario_memmap(paths: Dict[str, Any]) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Open exported scenario .npy arrays in read-only memmap mode."""
     return (
         np.load(paths["pi_plus_path"], mmap_mode="r"),
         np.load(paths["pi_minus_path"], mmap_mode="r"),
         np.load(paths["z_grid_path"], mmap_mode="r"),
     )
+
+
+def load_scenario_entry_from_memmap(
+    snapshot: dict,
+    rules: SolverRules,
+    memmap_meta: Dict[str, Any],
+) -> ScenarioMatrixCacheEntry:
+    """Reconstruct a ScenarioMatrixCacheEntry backed by zero-copy read-only memmaps."""
+    e1_iso = str(memmap_meta["e1_iso"])
+    h_days = int(memmap_meta["h_days"])
+    cache_key = _scenario_cache_key(snapshot, e1_iso, h_days, rules)
+    cached = _SCENARIO_CACHE.get(cache_key)
+    if cached is not None:
+        _SCENARIO_CACHE.move_to_end(cache_key)
+        return cached
+
+    pi_plus = np.load(memmap_meta["pi_plus_path"], mmap_mode="r")
+    pi_minus = np.load(memmap_meta["pi_minus_path"], mmap_mode="r")
+    iv0_h = np.load(memmap_meta["iv0_h_path"], mmap_mode="r")
+    layout = build_z_grid_layout(rules.plateau_sd, rules.plateau_target_sd)
+
+    by_ckey: Dict[Tuple[str, str, float], dict] = {}
+    for e in snapshot["expirations"]:
+        for c in e["contracts"]:
+            by_ckey[contract_key(c)] = c
+
+    raw_keys = memmap_meta.get("contract_keys")
+    if raw_keys is not None:
+        eligible_contracts = [by_ckey[(str(k[0]), str(k[1]), round(float(k[2]), 4))] for k in raw_keys]
+    else:
+        eligible_contracts = [
+            c
+            for e in sorted(snapshot["expirations"], key=lambda x: x["expiration"])
+            if e["expiration"] >= e1_iso and float(e["dte_trading"]) > float(h_days)
+            for c in e["contracts"]
+        ]
+
+    nc = len(eligible_contracts)
+    exec_buy = np.empty(nc, dtype=np.float64)
+    exec_sell = np.empty(nc, dtype=np.float64)
+    half_spread = np.empty(nc, dtype=np.float64)
+    c_index: Dict[Tuple[str, str, float], int] = {}
+    for idx, c in enumerate(eligible_contracts):
+        bid = float(c["bid"])
+        ask = float(c["ask"])
+        mid = float(c["mid"])
+        exec_buy[idx] = pricing.exec_price(bid, ask, mid, +1, rules.phi_entry)
+        exec_sell[idx] = pricing.exec_price(bid, ask, mid, -1, rules.phi_entry)
+        half_spread[idx] = 0.5 * max(0.0, ask - bid)
+        c_index[contract_key(c)] = idx
+
+    entry = ScenarioMatrixCacheEntry(
+        snapshot_id=str(memmap_meta["snapshot_id"]),
+        e1_iso=e1_iso,
+        h_days=h_days,
+        s0=float(memmap_meta["s0"]),
+        rate=float(memmap_meta["rate"]),
+        iv_atm_e1=float(memmap_meta["iv_atm_e1"]),
+        sigma_h=float(memmap_meta["sigma_h"]),
+        tau_h_tr=float(memmap_meta["tau_h_tr"]),
+        tau_h_cal=float(memmap_meta["tau_h_cal"]),
+        delta_v=float(memmap_meta["delta_v"]),
+        layout=layout,
+        contracts=tuple(eligible_contracts),
+        contract_index=c_index,
+        iv0_h=iv0_h,
+        exec_buy=exec_buy,
+        exec_sell=exec_sell,
+        half_spread=half_spread,
+        pi_plus=pi_plus,
+        pi_minus=pi_minus,
+    )
+    _SCENARIO_CACHE[cache_key] = entry
+    while len(_SCENARIO_CACHE) > _SCENARIO_CACHE_MAX:
+        _SCENARIO_CACHE.popitem(last=False)
+    return entry

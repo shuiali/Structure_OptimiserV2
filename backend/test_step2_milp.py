@@ -645,7 +645,7 @@ def test_toggles() -> None:
     for s in vel_out["structures"]:
         bpr_v = float(s["metrics"]["bpr"])
         assert float(s["metrics"]["p_atm"]) / bpr_v >= 0.12 - 1e-4
-        assert float(s["greeks"]["theta"]) / bpr_v >= 0.0020 - 1e-5
+        assert float(s["metrics"]["greeks"]["theta"]) / bpr_v >= 0.0020 - 1e-5
 
     # Short-front-theta toggle ON
     sft_rules = SolverRules(
@@ -711,3 +711,135 @@ def test_ast_no_caps() -> None:
                     if isinstance(node.func, ast.Attribute) and node.func.attr == "setOptionValue":
                         if node.args and isinstance(node.args[0], ast.Constant) and node.args[0].value == "time_limit":
                             pytest.fail("Wall-clock time_limit HiGHS option is forbidden in milp.py")
+
+
+# ---------------------------------------------------------------------------
+# 11. Canonical StructurePayload Schema Parity
+# ---------------------------------------------------------------------------
+def test_canonical_structure_schema() -> None:
+    snap = _make_compact_spx_snapshot(n_exp=2, n_strikes=5)
+    rules = SolverRules(
+        qty_ub=2,
+        max_legs=4,
+        plateau_sd=0.6,
+        plateau_target_sd=0.8,
+        plateau_eps_bpr=-0.06,
+        core_eps_bpr=-0.06,
+        lambda_tail_2p2=2.5,
+        lambda_tail_2p5=3.5,
+        kappa_slope=3.0,
+        min_score=7000.0,
+        include_triples=False,
+        allow_relaxation=False,
+    )
+    out = milp.run_discovery_sweep(snap, rules, max_bpr=40000.0)
+    assert len(out["structures"]) >= 1
+    for s in out["structures"]:
+        assert isinstance(s["feasible_holds"], list)
+        assert all(isinstance(h, int) for h in s["feasible_holds"])
+        assert s["proof"] in ("optimal", "gap", "node_limit")
+        assert isinstance(s["relaxations"], list)
+        m = s["metrics"]
+        assert "roc_pct" not in m
+        assert isinstance(m["ret_on_bpr_pct"], (int, float))
+        assert isinstance(m["theta_per_day"], (int, float))
+        assert isinstance(m["theta_over_bpr_pct"], (int, float))
+        assert "greeks" not in s
+        assert isinstance(m["greeks"], dict)
+        for gk in ("delta", "gamma", "theta", "vega", "weighted_vega", "volga", "vanna"):
+            assert gk in m["greeks"]
+        for leg in s["legs"]:
+            assert isinstance(leg["dte_trading"], (int, float))
+            assert isinstance(leg["dte_cal"], (int, float))
+            assert isinstance(leg["iv_cal_eq"], (int, float))
+        assert isinstance(s["sizing"]["n_for_budget"], int)
+
+
+# ---------------------------------------------------------------------------
+# 12. Scenario Cache Non-Contamination & Missing-Expiry Guard
+# ---------------------------------------------------------------------------
+def test_scenario_cache_no_cross_window_contamination() -> None:
+    scenarios.clear_scenario_cache()
+    full = feed.generate_synthetic_chain("SPX", regime="synthetic_backwardation", seed=42)
+    exps = [e for e in full["expirations"] if float(e["dte_trading"]) >= 16.0]
+    e1, e2, e3 = exps[0], exps[1], exps[2]
+    rules = SolverRules()
+
+    snap_ab = copy.deepcopy(full)
+    snap_ab["expirations"] = [e1, e2]
+    snap_ac = copy.deepcopy(full)
+    snap_ac["expirations"] = [e1, e3]
+
+    entry_ab = scenarios.get_or_build_scenarios(snap_ab, e1["expiration"], 5, rules)
+    entry_ac = scenarios.get_or_build_scenarios(snap_ac, e1["expiration"], 5, rules)
+    assert entry_ab is not entry_ac
+
+    w_c, _, _, _ = scenarios.slice_window_scenarios(entry_ac, (e1["expiration"], e3["expiration"]))
+    assert {c["expiration"] for c in w_c} == {e1["expiration"], e3["expiration"]}
+
+    with pytest.raises(ValueError, match="missing from scenario cache"):
+        scenarios.slice_window_scenarios(entry_ab, (e1["expiration"], e3["expiration"]))
+
+
+# ---------------------------------------------------------------------------
+# 13. Conflicting max_bpr < bpr_min Raises ValueError
+# ---------------------------------------------------------------------------
+def test_conflicting_max_bpr_rejected() -> None:
+    snap = _make_tiny_snapshot(n_strikes=5)
+    w_exps = tuple(e["expiration"] for e in snap["expirations"])
+    rules = SolverRules(bpr_min=500.0)
+    with pytest.raises(ValueError, match="Conflicting BPR limits"):
+        milp.build_window_model(snap, w_exps, 5, rules, max_bpr=250.0)
+
+
+# ---------------------------------------------------------------------------
+# 14. LP Solver Errors Are Not Misclassified As Infeasible
+# ---------------------------------------------------------------------------
+def test_lp_solver_error_not_infeasible(monkeypatch: pytest.MonkeyPatch) -> None:
+    import highspy
+
+    snap = _make_tiny_snapshot(n_strikes=5)
+    w_exps = tuple(e["expiration"] for e in snap["expirations"])
+    rules = SolverRules()
+    bundle = milp.build_window_model(snap, w_exps, 5, rules)
+
+    err_status = getattr(highspy.HighsModelStatus, "kSolveError", highspy.HighsModelStatus.kModelError)
+    monkeypatch.setattr(highspy.Highs, "getModelStatus", lambda self: err_status)
+    lp_status, feas, _bound, cert = milp.screen_window_lp_status(bundle, rules)
+    assert lp_status == "solver_error"
+    assert feas is False
+    assert "error" in cert.lower()
+
+
+# ---------------------------------------------------------------------------
+# 15. Fast Projected LP Screen Matches Full LP Screen Parity
+# ---------------------------------------------------------------------------
+def test_screen_window_lp_fast_parity() -> None:
+    snap = _make_compact_spx_snapshot(n_exp=2, n_strikes=5)
+    w_exps = tuple(e["expiration"] for e in snap["expirations"])
+
+    feas_rules = SolverRules(
+        qty_ub=2,
+        max_legs=4,
+        plateau_sd=0.6,
+        plateau_target_sd=0.8,
+        plateau_eps_bpr=-0.06,
+        core_eps_bpr=-0.06,
+        lambda_tail_2p2=2.5,
+        lambda_tail_2p5=3.5,
+        kappa_slope=3.0,
+        min_score=7000.0,
+    )
+    b_feas = milp.build_window_model(snap, w_exps, 14, feas_rules)
+    st1, f1, bnd1, _ = milp.screen_window_lp_status(b_feas, feas_rules)
+    st2, f2, bnd2, _ = milp.screen_window_lp_fast(snap, w_exps, 14, feas_rules)
+    assert st1 == st2 == "optimal"
+    assert f1 is f2 is True
+    assert abs(bnd1 - bnd2) <= 1e-4
+
+    infeas_rules = SolverRules(plateau_sd=2.4, plateau_target_sd=2.5, plateau_eps_bpr=0.95)
+    b_inf = milp.build_window_model(snap, w_exps, 14, infeas_rules)
+    st3, f3, _bnd3, _ = milp.screen_window_lp_status(b_inf, infeas_rules)
+    st4, f4, _bnd4, _ = milp.screen_window_lp_fast(snap, w_exps, 14, infeas_rules)
+    assert st3 == st4 == "infeasible"
+    assert f3 is f4 is False

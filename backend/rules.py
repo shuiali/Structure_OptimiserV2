@@ -51,7 +51,8 @@ class SolverRules(BaseModel):
     # Enumeration & relaxation controls
     primitive_only: bool = True
     allow_relaxation: bool = True
-    node_limit: int = Field(default=200_000, ge=1)
+    node_limit: int = Field(default=2_000, ge=1)
+    fast_first_pass_nodes: int = Field(default=150, ge=1)
     mip_rel_gap: float = Field(default=1e-4, ge=0.0)
     mip_abs_gap: float = Field(default=1e-6, ge=0.0)
     min_score: float = 0.0

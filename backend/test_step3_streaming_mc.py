@@ -399,3 +399,227 @@ async def test_api_cors_and_dead_routes_removed():
             },
         )
         assert "access-control-allow-origin" not in bad_cors.headers
+
+
+@pytest.mark.asyncio
+async def test_discover_rejects_conflicting_max_bpr():
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://localhost") as client:
+        snap_id = await _create_synthetic_snapshot(client)
+        resp = await client.post(
+            "/api/discover",
+            json={
+                "snapshot_id": snap_id,
+                "max_bpr": 100.0,
+                "rules": {"bpr_min": 250.0},
+            },
+        )
+        assert resp.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_live_job_full_chain_default_rules_and_schema():
+    from backend import bpr as bpr_mod, feed
+
+    async with _live_server() as base_url:
+        async with httpx.AsyncClient(base_url=base_url, timeout=180.0) as client:
+            snap_resp = await client.post(
+                "/api/snapshot",
+                json={"symbol": "SPX", "source": "synthetic_backwardation", "seed": 42},
+            )
+            assert snap_resp.status_code == 200
+            snap_id = snap_resp.json()["snapshot_id"]
+            snap = feed.get_cached_snapshot(snap_id)
+            assert snap is not None
+
+            disc = await client.post(
+                "/api/discover",
+                json={
+                    "snapshot_id": snap_id,
+                    "rules": {
+                        "workers": 4,
+                        "include_triples": False,
+                        "allow_relaxation": True,
+                        "node_limit": 100,
+                        "fast_first_pass_nodes": 50,
+                    },
+                },
+            )
+            assert disc.status_code == 202
+            job_id = disc.json()["job_id"]
+
+            plan_evt: Optional[Dict[str, Any]] = None
+            relax_levels: List[str] = []
+            wave_started = False
+            structs: List[Dict[str, Any]] = []
+            max_nodes_seen = 0
+            async with client.stream("GET", f"/api/discover/{job_id}/stream") as resp:
+                buf = ""
+                async for chunk in resp.aiter_text():
+                    buf += chunk
+                    while "\n\n" in buf:
+                        block, buf = buf.split("\n\n", 1)
+                        parsed = _parse_sse_block(block)
+                        if parsed is None:
+                            continue
+                        _, evt_name, payload = parsed
+                        if evt_name == "plan":
+                            plan_evt = payload
+                        elif evt_name == "relaxation":
+                            relax_levels.append(str(payload.get("level")))
+                        elif evt_name == "wave_start":
+                            wave_started = True
+                        elif evt_name == "progress":
+                            max_nodes_seen = max(max_nodes_seen, int(payload.get("nodes", 0)))
+                        elif evt_name == "structure":
+                            structs.append(payload)
+                        elif evt_name == "done":
+                            break
+                    if structs or (wave_started and max_nodes_seen > 0) or (plan_evt and "event: done" in buf):
+                        break
+
+            await client.post(f"/api/discover/{job_id}/stop")
+            assert plan_evt is not None
+            assert isinstance(plan_evt["lp_feasible"], int)
+            assert isinstance(plan_evt["lp_infeasible"], int)
+            assert plan_evt["lp_feasible"] == 0  # strict default on full synth chain truthfully reported as 0 LP-feasible
+            assert plan_evt["lp_infeasible"] > 0
+            assert len(relax_levels) >= 1
+            assert wave_started is True
+            assert max_nodes_seen > 0 or len(structs) > 0
+
+            if structs:
+                s = structs[0]
+                assert isinstance(s["feasible_holds"], list)
+                assert all(isinstance(h, int) for h in s["feasible_holds"])
+                assert s["proof"] in ("optimal", "gap", "node_limit")
+                assert isinstance(s["relaxations"], list)
+                assert "ret_on_bpr_pct" in s["metrics"]
+                assert "theta_per_day" in s["metrics"]
+                assert "theta_over_bpr_pct" in s["metrics"]
+                assert "greeks" in s["metrics"]
+                # Independent BPR check
+                exp_map = {e["expiration"]: e for e in snap["expirations"]}
+                w_contracts = [c for w_e in s["window"] for c in exp_map[w_e]["contracts"]]
+                bpr_mats = bpr_mod.bpr_row_coefficients(
+                    w_contracts, s["window"][0], snap["spot"], snap["rate"], 0.75, 0.50, 1.50
+                )
+                qmap = {(l["expiration"], l["option_type"], round(float(l["strike"]), 4)): int(l["qty"]) for l in s["legs"]}
+                qp = [max(0, qmap.get((c["expiration"], c["option_type"], round(float(c["strike"]), 4)), 0)) for c in w_contracts]
+                qm = [max(0, -qmap.get((c["expiration"], c["option_type"], round(float(c["strike"]), 4)), 0)) for c in w_contracts]
+                indep_bpr = bpr_mod.evaluate_bpr(qp, qm, bpr_mats, model="conservative", bpr_min=250.0).bpr
+                assert abs(indep_bpr - float(s["metrics"]["bpr"])) <= 0.05
+
+
+@pytest.mark.asyncio
+async def test_dig_deeper_no_stale_done_replay():
+    import copy
+    from backend import feed
+
+    full = feed.generate_synthetic_chain("SPX", regime="synthetic_backwardation", seed=42)
+    exps = [e for e in full["expirations"] if float(e["dte_trading"]) >= 16.0]
+    tiny_snap = copy.deepcopy(full)
+    tiny_snap["expirations"] = [exps[0], exps[len(exps) // 2], exps[-1]]
+    tiny_snap["snapshot_id"] = f"dd_test_{full['snapshot_id'][:8]}"
+    feed.put_cached_snapshot(tiny_snap)
+
+    async with _live_server() as base_url:
+        async with httpx.AsyncClient(base_url=base_url, timeout=60.0) as client:
+            snap_id = tiny_snap["snapshot_id"]
+            disc = await client.post(
+                "/api/discover",
+                json={
+                    "snapshot_id": snap_id,
+                    "rules": {
+                        "workers": 2,
+                        "plateau_sd": 0.8,
+                        "plateau_target_sd": 1.0,
+                        "plateau_eps_bpr": -0.04,
+                        "core_eps_bpr": -0.04,
+                        "lambda_tail_2p2": 2.5,
+                        "lambda_tail_2p5": 3.5,
+                        "kappa_slope": 3.0,
+                        "include_triples": False,
+                        "allow_relaxation": False,
+                        "node_limit": 1,
+                        "fast_first_pass_nodes": 1,
+                    },
+                },
+            )
+            assert disc.status_code == 202
+            job_id = disc.json()["job_id"]
+
+            last_eid = 0
+            done_1: Optional[Dict[str, Any]] = None
+            async with client.stream("GET", f"/api/discover/{job_id}/stream") as resp:
+                buf = ""
+                async for chunk in resp.aiter_text():
+                    buf += chunk
+                    while "\n\n" in buf:
+                        block, buf = buf.split("\n\n", 1)
+                        parsed = _parse_sse_block(block)
+                        if parsed is None:
+                            continue
+                        last_eid = max(last_eid, parsed[0])
+                        if parsed[1] == "done":
+                            done_1 = parsed[2]
+                            break
+                    if done_1 is not None:
+                        break
+
+            assert done_1 is not None
+            assert done_1["node_limit_windows"] >= 1
+            assert done_1["exhaustive"] is False
+
+            dd_resp = await client.post(f"/api/discover/{job_id}/dig-deeper")
+            assert dd_resp.status_code == 200
+            dd_data = dd_resp.json()
+            assert dd_data["requeued_windows"] >= 1
+            assert dd_data["state"] == "running"
+
+            seen_events_after: List[str] = []
+            async with client.stream(
+                "GET",
+                f"/api/discover/{job_id}/stream?after_event_id={last_eid}",
+            ) as resp2:
+                buf = ""
+                async for chunk in resp2.aiter_text():
+                    buf += chunk
+                    while "\n\n" in buf:
+                        block, buf = buf.split("\n\n", 1)
+                        parsed = _parse_sse_block(block)
+                        if parsed is None:
+                            continue
+                        seen_events_after.append(parsed[1])
+                        if parsed[1] == "done":
+                            break
+                    if "done" in seen_events_after:
+                        break
+
+            assert seen_events_after[0] != "done"
+            assert "progress" in seen_events_after
+            assert seen_events_after[-1] == "done"
+
+
+@pytest.mark.asyncio
+async def test_worker_failure_prevents_exhaustive():
+    from backend import jobs
+
+    mgr = jobs.DiscoveryJobManager()
+    try:
+        job = jobs.DiscoveryJob(
+            job_id="fail_test_01",
+            snapshot={"snapshot_id": "s", "expirations": []},
+            rules=jobs.SolverRules(),
+            max_bpr=None,
+            flag=mgr._manager.Value("i", 0),
+        )
+        job.failed_windows = 1
+        job.windows_done = 1
+        job.windows_total = 1
+        payload = mgr._build_done_payload(job)
+        assert payload["exhaustive"] is False
+        assert payload["failed_windows"] == 1
+        assert payload["reason"] == "error"
+    finally:
+        mgr.shutdown()

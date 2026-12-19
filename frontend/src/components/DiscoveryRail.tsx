@@ -67,7 +67,7 @@ export const DiscoveryRail: React.FC<DiscoveryRailProps> = ({
       filter === 'starred'
         ? watchlist
         : filter === 'strict'
-        ? structures.filter((s) => s.relaxations.length === 0)
+        ? structures.filter((s) => (s.relaxations ?? []).length === 0)
         : structures;
 
     const sorted = [...base].sort((a, b) => {
@@ -315,9 +315,9 @@ export const DiscoveryRail: React.FC<DiscoveryRailProps> = ({
                         BPR ${Math.round(item.metrics.bpr).toLocaleString('en-US')}
                       </span>
                       <span className="num text-[#F2B84B]">±{minPlateau.toFixed(1)}σ</span>
-                      {item.relaxations.length > 0 && (
+                      {(item.relaxations ?? []).length > 0 && (
                         <span
-                          title={item.relaxations
+                          title={(item.relaxations ?? [])
                             .map((r) => `${r.constraint}: ${r.from} → ${r.to}`)
                             .join('; ')}
                           className="rounded bg-[#F2B84B]/15 px-1.5 py-0.2 text-[10px] text-[#F2B84B]"

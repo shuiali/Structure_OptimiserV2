@@ -24,10 +24,11 @@ DELTA_MAX = 0.85
 MAX_REL_SPREAD = 0.35
 MIN_ABS_SPREAD_ALLOW = 0.10
 MIN_OI = 5
-STREAM_CHUNK_SIZE = 1000
+STREAM_CHUNK_SIZE = 500
 STREAM_CHUNK_DELAY_S = 0.6
 STREAM_HARD_TIMEOUT_S = 25.0
 STREAM_IDLE_DONE_S = 2.0
+TARGET_COVERAGE_PCT = 98.0
 MIN_COVERAGE_PCT = 90.0
 DEFAULT_RISK_FREE_RATE = 0.045
 
@@ -168,6 +169,8 @@ def build_chain_snapshot(
     market_open: bool,
     vol_stats: dict,
     coverage_pct: float = 100.0,
+    expected_meta: Optional[Dict[str, dict]] = None,
+    received_syms: Optional[Sequence[str]] = None,
 ) -> dict:
     """Filter, calibrate, anchor spot if closed, guard convexity, and freeze snapshot."""
     dropped_liquidity = 0
@@ -195,6 +198,7 @@ def build_chain_snapshot(
                 "t_cal": float(e["t_cal"]),
                 "dte_trading": float(e["t_tr"]) * clock.TRADING_DAYS_PER_YEAR,
                 "dte_calendar": float(e["t_cal"]) * clock.CALENDAR_DAYS_PER_YEAR,
+                "dte_cal": float(e["t_cal"]) * clock.CALENDAR_DAYS_PER_YEAR,
                 "contracts": clean,
             })
 
@@ -238,8 +242,54 @@ def build_chain_snapshot(
         raise ValueError(f"No contracts passed delta/convexity filters for {symbol}")
 
     sessions = clock.export_sessions(as_of_et, days_ahead=120)
+    strike_range_by_expiration: Dict[str, List[float]] = {}
+    coverage_by_expiration: Dict[str, float] = {}
+    coverage_by_type: Dict[str, float] = {}
+
+    if expected_meta is not None:
+        rx_set = set(received_syms or ())
+        expected_contracts = len(expected_meta)
+        received_contracts = sum(1 for s in expected_meta if s in rx_set)
+        missing_contracts = max(0, expected_contracts - received_contracts)
+        exp_tot: Dict[str, int] = {}
+        exp_rx: Dict[str, int] = {}
+        type_tot: Dict[str, int] = {"C": 0, "P": 0}
+        type_rx: Dict[str, int] = {"C": 0, "P": 0}
+        for ssym, meta in expected_meta.items():
+            exp_iso = str(meta["expiration"])
+            ot = str(meta["option_type"])
+            exp_tot[exp_iso] = exp_tot.get(exp_iso, 0) + 1
+            type_tot[ot] = type_tot.get(ot, 0) + 1
+            if ssym in rx_set:
+                exp_rx[exp_iso] = exp_rx.get(exp_iso, 0) + 1
+                type_rx[ot] = type_rx.get(ot, 0) + 1
+        for exp_iso, tot in sorted(exp_tot.items()):
+            coverage_by_expiration[exp_iso] = round(100.0 * exp_rx.get(exp_iso, 0) / max(tot, 1), 2)
+        for ot, tot in sorted(type_tot.items()):
+            if tot > 0:
+                coverage_by_type[ot] = round(100.0 * type_rx.get(ot, 0) / tot, 2)
+    else:
+        total_final = sum(len(e["contracts"]) for e in final_exps)
+        expected_contracts = total_final
+        received_contracts = total_final
+        missing_contracts = 0
+        for e in final_exps:
+            coverage_by_expiration[str(e["expiration"])] = round(float(coverage_pct), 2)
+        coverage_by_type = {"C": round(float(coverage_pct), 2), "P": round(float(coverage_pct), 2)}
+
+    for e in final_exps:
+        ks = [float(c["strike"]) for c in e["contracts"]]
+        if ks:
+            strike_range_by_expiration[str(e["expiration"])] = [min(ks), max(ks)]
+
     feed_audit = {
         "coverage_pct": round(float(coverage_pct), 2),
+        "expected_contracts": int(expected_contracts),
+        "received_contracts": int(received_contracts),
+        "missing_contracts": int(missing_contracts),
+        "coverage_by_expiration": coverage_by_expiration,
+        "coverage_by_type": coverage_by_type,
+        "strike_range_by_expiration": strike_range_by_expiration,
         "dropped_liquidity": dropped_liquidity,
         "dropped_delta": dropped_delta,
         "convexity_removed": convexity_removed,
@@ -481,7 +531,7 @@ async def collect_dxlink_quotes(
             now = time.monotonic()
             if len(quotes) >= expected:
                 break
-            if cov >= MIN_COVERAGE_PCT and (now - last_rx) >= idle_done_s:
+            if cov >= TARGET_COVERAGE_PCT and (now - last_rx) >= idle_done_s:
                 break
             if now >= deadline:
                 break
@@ -490,7 +540,7 @@ async def collect_dxlink_quotes(
     await _subscribe_and_collect(streamer_symbols, deadline1)
 
     missing = [s for s in streamer_symbols if s not in quotes]
-    if missing and len(quotes) / expected < 0.98:
+    if missing and (100.0 * len(quotes) / expected) < TARGET_COVERAGE_PCT:
         deadline2 = time.monotonic() + min(8.0, hard_timeout_s * 0.35)
         await _subscribe_and_collect(missing, deadline2)
 
@@ -680,6 +730,8 @@ async def fetch_live_tastytrade_chain(
         market_open=market_open,
         vol_stats={},
         coverage_pct=coverage_pct,
+        expected_meta=meta_by_sym,
+        received_syms=list(quotes.keys()),
     )
     snap["vol_stats"] = await volstats.compute_vol_stats(
         sym, snap["expirations"], as_of_et, dxlink_closes=dxlink_closes, market_open=market_open

@@ -3,7 +3,9 @@ import { render, screen, fireEvent } from '@testing-library/react';
 import { App } from '../App';
 import { PayoffChart } from '../components/PayoffChart';
 import { SolverRulesPopover } from '../components/SolverRulesPopover';
-import { DEFAULT_SOLVER_RULES } from '../types/terminal';
+import { DiscoveryRail } from '../components/DiscoveryRail';
+import { normalizeStructurePayload, upsertStructureMap } from '../hooks/useDiscoveryStream';
+import { DEFAULT_SOLVER_RULES, type StructurePayload } from '../types/terminal';
 
 describe('SPX Architect v5 Liquid Glass Terminal', () => {
   beforeEach(() => {
@@ -112,5 +114,85 @@ describe('SPX Architect v5 Liquid Glass Terminal', () => {
 
     fireEvent.click(screen.getByText(/Short front theta/i));
     expect(onChangeRules).toHaveBeenCalled();
+  });
+
+  it('DiscoveryRail renders canonical backend payload and stream helper upserts better-J updates', () => {
+    const raw: StructurePayload = {
+      id: 'abc123',
+      window: ['2026-05-15', '2026-06-19'],
+      wave: 1,
+      best_hold_days: 7,
+      feasible_holds: [5, 7],
+      legs: [
+        {
+          symbol: 'SPXW260515P05850000',
+          expiration: '2026-05-15',
+          option_type: 'P',
+          strike: 5850,
+          qty: -1,
+          mid: 42.5,
+          bid: 42.0,
+          ask: 43.0,
+          iv: 0.165,
+          iv_cal_eq: 0.137,
+          dte_trading: 10,
+          dte_cal: 14,
+        },
+      ],
+      metrics: {
+        bpr: 2500,
+        net_debit: 1800,
+        slippage_drag_usd: 45,
+        slippage_drag_pct: 1.8,
+        p_atm: 320,
+        ret_on_bpr_pct: 12.8,
+        theta_per_day: 18.5,
+        theta_over_bpr_pct: 0.74,
+        plateau_sd: { down: 1.5, up: 1.8 },
+        tail_2p5_down: -600,
+        tail_2p5_up: -550,
+        j: 110.5,
+        greeks: {
+          delta: 0.1,
+          gamma: -0.02,
+          theta: 18.5,
+          vega: 12.0,
+          weighted_vega: 10.5,
+          volga: 0.3,
+          vanna: -0.1,
+        },
+      },
+      proof: 'optimal',
+      relaxations: [{ constraint: 'plateau_sd', from: 1.8, to: 1.5 }],
+      payoff_group_id: 'grp1',
+      sizing: { n_for_budget: null },
+    };
+
+    const norm = normalizeStructurePayload(raw);
+    expect(norm).not.toBeNull();
+    expect(normalizeStructurePayload({ id: 'bad', metrics: { roc_pct: 10 } })).toBeNull();
+
+    const upgraded = { ...raw, best_hold_days: 10, metrics: { ...raw.metrics, j: 180.0 } };
+    const merged = upsertStructureMap([raw], [upgraded]);
+    expect(merged.length).toBe(1);
+    expect(merged[0].metrics.j).toBe(180.0);
+    expect(merged[0].best_hold_days).toBe(10);
+
+    render(
+      <DiscoveryRail
+        structures={merged}
+        watchlist={[]}
+        selectedId={null}
+        pinnedGhostId={null}
+        isStarred={() => false}
+        onSelect={() => {}}
+        onToggleStar={() => {}}
+        onTogglePinGhost={() => {}}
+        collapsed={false}
+        onToggleCollapse={() => {}}
+      />
+    );
+    expect(screen.getByText('+12.8%')).toBeInTheDocument();
+    expect(screen.getByText('Relaxed')).toBeInTheDocument();
   });
 });

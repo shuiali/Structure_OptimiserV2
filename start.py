@@ -43,8 +43,33 @@ def ensure_frontend_built() -> None:
     subprocess.run([npm, "run", "build"], cwd=str(FRONTEND), check=True)
 
 
+def ensure_rust_core_built() -> None:
+    try:
+        import spx_core  # noqa: F401
+        return
+    except ImportError:
+        pass
+    rust_dir = ROOT / "rust_core"
+    if not (rust_dir / "Cargo.toml").is_file():
+        print("[start.py] Warning: rust_core not found; using NumPy fallback.")
+        return
+    if shutil.which("cargo") is None:
+        print("[start.py] Warning: cargo not found on PATH; using NumPy fallback.")
+        return
+    print("[start.py] Building Rust spx_core extension via maturin...")
+    try:
+        subprocess.run(
+            [sys.executable, "-m", "maturin", "develop", "--release"],
+            cwd=str(rust_dir),
+            check=True,
+        )
+    except Exception as exc:
+        print(f"[start.py] Warning: failed to build spx_core ({exc}); using NumPy fallback.")
+
+
 def main() -> None:
     load_env_file()
+    ensure_rust_core_built()
     ensure_frontend_built()
     port = int(os.environ.get("PORT", "8000"))
     host = os.environ.get("HOST", "127.0.0.1")

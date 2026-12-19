@@ -146,6 +146,11 @@ async def start_discover(req: DiscoverRequest):
     snap = feed.get_cached_snapshot(req.snapshot_id)
     if snap is None:
         raise HTTPException(status_code=404, detail=f"Snapshot not found: {req.snapshot_id}")
+    if req.max_bpr is not None and float(req.max_bpr) < float(req.rules.bpr_min) - 1e-9:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Conflicting BPR limits: max_bpr ({req.max_bpr:.2f}) < rules.bpr_min ({req.rules.bpr_min:.2f})",
+        )
     job_id = job_manager.create_job(snapshot=snap, rules=req.rules, max_bpr=req.max_bpr)
     return {"job_id": job_id}
 
@@ -154,6 +159,7 @@ async def start_discover(req: DiscoverRequest):
 async def stream_discover(
     job_id: str,
     last_event_id: Optional[str] = Header(default=None, alias="Last-Event-ID"),
+    after_event_id: Optional[int] = Query(default=None, ge=0),
 ):
     if job_manager.get_job(job_id) is None:
         raise HTTPException(status_code=404, detail=f"Job not found: {job_id}")
@@ -163,6 +169,8 @@ async def stream_discover(
             parsed_last_id = int(last_event_id.strip())
         except ValueError as exc:
             raise HTTPException(status_code=400, detail="Invalid Last-Event-ID") from exc
+    elif after_event_id is not None:
+        parsed_last_id = int(after_event_id)
 
     return StreamingResponse(
         job_manager.stream_events(job_id, last_event_id=parsed_last_id),
