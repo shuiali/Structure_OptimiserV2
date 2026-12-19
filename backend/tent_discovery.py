@@ -41,6 +41,10 @@ def _gaussian_weights(z_grid: np.ndarray, sigma_scale: float = RV_IV_PRIOR) -> n
 
 
 _W_SCORE = _gaussian_weights(_Z_SCORE_GRID, RV_IV_PRIOR)
+_Z_CORE_IDX = np.array(
+    [int(np.argmin(np.abs(_Z_SCORE_GRID - zv))) for zv in (-0.4, 0.0, 0.4)],
+    dtype=np.int32,
+)
 _Z_FP = np.array([-2.5, -2.0, -1.5, -1.0, -0.5, 0.0, 0.5, 1.0, 1.5, 2.0, 2.5], dtype=np.float64)
 _Z_FP_IDX = np.array([int(np.argmin(np.abs(_Z_SCORE_GRID - zv))) for zv in _Z_FP], dtype=np.int32)
 _Z_TAIL_2P5_NEG = int(np.argmin(np.abs(_Z_SCORE_GRID - (-2.5))))
@@ -57,6 +61,8 @@ _Z_MILP_GRID = np.array(
     dtype=np.float64,
 )
 _Z_MILP_ATM_IDX = 9
+_Z_MILP_CORE_VOL_IDX = (8, 9, 10)  # z = -0.4, 0.0, +0.4
+_Z_MILP_SIDE_CORE_IDX = (8, 10)    # z = -0.4, +0.4
 _W_MILP = _gaussian_weights(_Z_MILP_GRID, RV_IV_PRIOR)
 _MILP_TAIL_IDX = (0, 1, 17, 18)
 
@@ -68,6 +74,8 @@ class TentMilpTask:
     hold_days: int
     core_sd: float
     bpr_cap: float
+    per_side: int = 8
+    qty_ub: int = 2
     relaxation_level: int = 0
     drop_volga: bool = False
     drop_anti: bool = False
@@ -384,17 +392,17 @@ def score_tent_structure(
             "skew_slope": float(c.get("skew_slope", 0.0)),
         })
 
+    w_score = _gaussian_weights(_Z_SCORE_GRID, float(rules.rv_iv_ratio))
     pnl_flat = pnl_all[:, VOL_FLAT]
     pnl_corr = pnl_all[:, VOL_CORR]
     p_atm_flat = float(pnl_flat[_Z_SCORE_ATM_IDX])
-    p_atm_corr = float(pnl_corr[_Z_SCORE_ATM_IDX])
     p_atm_vol_up = float(pnl_all[_Z_SCORE_ATM_IDX, VOL_UP])
     p_atm_vol_dn = float(pnl_all[_Z_SCORE_ATM_IDX, VOL_DOWN])
 
-    ev_corr = float(np.dot(_W_SCORE, pnl_corr))
-    ev_flat = float(np.dot(_W_SCORE, pnl_flat))
+    ev_corr = float(np.dot(w_score, pnl_corr))
+    ev_flat = float(np.dot(w_score, pnl_flat))
     ev_usd = 0.70 * ev_corr + 0.30 * ev_flat
-    win_prob_pct = float(100.0 * np.sum(_W_SCORE[pnl_corr > 0.0]))
+    win_prob_pct = float(100.0 * np.sum(w_score[pnl_corr > 0.0]))
 
     dn_buf = _walk_buffer_sd(pnl_corr, _Z_SCORE_GRID, _Z_SCORE_ATM_IDX, -1)
     up_buf = _walk_buffer_sd(pnl_corr, _Z_SCORE_GRID, _Z_SCORE_ATM_IDX, +1)
@@ -407,8 +415,10 @@ def score_tent_structure(
     theta_over_bpr_pct = 100.0 * g_theta / bpr_val
     slip_pct = 100.0 * slippage_drag_usd / bpr_val
 
-    worst_vol_atm = min(p_atm_vol_dn, p_atm_flat, p_atm_vol_up, p_atm_corr)
-    worst_vol_roc_pct = 100.0 * worst_vol_atm / bpr_val
+    min_core_vol_pnl = float(
+        np.min(pnl_all[_Z_CORE_IDX][:, [VOL_FLAT, VOL_CORR, VOL_UP, VOL_DOWN]])
+    )
+    worst_vol_roc_pct = 100.0 * min_core_vol_pnl / bpr_val
 
     tail_vals = pnl_all[_Z_TAIL_PEN_IDX, :3]
     tail_penalty = float(max(0.0, -float(np.min(tail_vals))))
@@ -455,6 +465,7 @@ def score_tent_structure(
             "win_prob_pct": round(win_prob_pct, 1),
             "atm_pnl_vol_down": round(p_atm_vol_dn, 2),
             "atm_pnl_vol_up": round(p_atm_vol_up, 2),
+            "min_core_vol_pnl": round(min_core_vol_pnl, 2),
             "theta_per_day": round(g_theta, 4),
             "theta_over_bpr_pct": round(theta_over_bpr_pct, 4),
             "tail_penalty": round(tail_penalty, 2),
@@ -771,6 +782,156 @@ def generate_wide_tent_seeds(
     return out
 
 
+def generate_wide_tent_seeds_rust(
+    snapshot: dict,
+    rules: SolverRules,
+    max_bpr: Optional[float] = None,
+    interrupt_check: Optional[Callable[[], bool]] = None,
+) -> List[Dict[str, Any]]:
+    """Rust-accelerated full-chain Stage-0 discovery across 6 families incl. ratio legs."""
+    if interrupt_check is not None and interrupt_check():
+        return []
+    if not core_bridge.USING_RUST:
+        return generate_wide_tent_seeds(snapshot, rules, max_bpr, interrupt_check)
+
+    exps = sorted(snapshot["expirations"], key=lambda e: e["expiration"])
+    if len(exps) < 2:
+        return []
+
+    s0 = float(snapshot["spot"])
+    rate = float(snapshot["rate"])
+    bpr_cap = float(max_bpr) if max_bpr is not None else float(rules.bpr_ub)
+    has_cap = max_bpr is not None
+
+    exp_t_tr: List[float] = []
+    exp_t_cal: List[float] = []
+    exp_atm_iv: List[float] = []
+    exp_dte_tr: List[float] = []
+
+    flat_contracts: List[dict] = []
+    exp_idx_arr: List[int] = []
+    strike_arr: List[float] = []
+    f0_arr: List[float] = []
+    t_tr_arr: List[float] = []
+    t_cal_arr: List[float] = []
+    iv_arr: List[float] = []
+    carry_arr: List[float] = []
+    bid_arr: List[float] = []
+    ask_arr: List[float] = []
+    mid_arr: List[float] = []
+    delta_arr: List[float] = []
+    theta_arr: List[float] = []
+    volga_arr: List[float] = []
+    is_call_arr: List[bool] = []
+
+    for ei, e in enumerate(exps):
+        exp_t_tr.append(float(e["t_tr"]))
+        exp_t_cal.append(float(e["t_cal"]))
+        exp_atm_iv.append(float(e["atm_iv"]))
+        exp_dte_tr.append(float(e["dte_trading"]))
+        for c in e["contracts"]:
+            flat_contracts.append(c)
+            exp_idx_arr.append(ei)
+            strike_arr.append(float(c["strike"]))
+            f0_arr.append(float(c["forward"]))
+            t_tr_arr.append(float(c["t_tr"]))
+            t_cal_arr.append(float(c["t_cal"]))
+            iv_arr.append(float(c["iv"]))
+            carry_arr.append(float(c.get("carry", rate)))
+            bid_arr.append(float(c["bid"]))
+            ask_arr.append(float(c["ask"]))
+            mid_arr.append(float(c["mid"]))
+            delta_arr.append(float(c["delta"]))
+            theta_arr.append(float(c["theta_per_td"]))
+            volga_arr.append(float(c["volga"]))
+            is_call_arr.append(c["option_type"] == "C")
+
+    hold_grid = [h for h in (3, 5, 7, 10, 14, 21) if any(d >= h + 1.0 - 1e-6 for d in exp_dte_tr)]
+    if not hold_grid:
+        hold_grid = [max(2, int(math.floor(exp_dte_tr[0] - 1.0)))]
+
+    raw_cands = core_bridge.discover_rust_candidates(
+        exp_idx=exp_idx_arr,
+        strike=strike_arr,
+        f0=f0_arr,
+        t_tr=t_tr_arr,
+        t_cal=t_cal_arr,
+        iv=iv_arr,
+        carry=carry_arr,
+        bid=bid_arr,
+        ask=ask_arr,
+        mid=mid_arr,
+        delta=delta_arr,
+        theta_per_td=theta_arr,
+        volga=volga_arr,
+        is_call=is_call_arr,
+        exp_t_tr=exp_t_tr,
+        exp_t_cal=exp_t_cal,
+        exp_atm_iv=exp_atm_iv,
+        exp_dte_tr=exp_dte_tr,
+        s0=s0,
+        rate=rate,
+        phi_entry=float(rules.phi_entry),
+        phi_exit=float(rules.phi_exit),
+        fee_per_side=float(rules.fee_per_side),
+        rv_iv_ratio=float(rules.rv_iv_ratio),
+        beta_s=BETA_S,
+        bpr_min=float(rules.bpr_min),
+        bpr_cap=bpr_cap,
+        bpr_conservative=(rules.bpr_model == "conservative"),
+        velocity_on=bool(rules.velocity_on),
+        rho_min=float(rules.rho_min),
+        theta_min=float(rules.theta_min),
+        short_front_theta=bool(rules.short_front_theta),
+        include_triples=bool(rules.include_triples),
+        drop_anti_core=bool(rules.drop_anti_core),
+        min_legs=int(rules.min_legs),
+        max_legs=int(rules.max_legs),
+        max_qty=min(int(rules.qty_ub), 2),
+        hold_grid=hold_grid,
+    )
+    if raw_cands is None:
+        return generate_wide_tent_seeds(snapshot, rules, max_bpr, interrupt_check)
+
+    by_id: Dict[str, Dict[str, Any]] = {}
+    for leg_pairs, h_val, fam_tag, _j_rust in raw_cands:
+        if interrupt_check is not None and interrupt_check():
+            break
+        active = [(flat_contracts[ci], int(q)) for ci, q in leg_pairs if int(q) != 0]
+        if not active:
+            continue
+        w_exps = tuple(sorted({str(c["expiration"]) for c, _ in active}))
+        s_out = score_tent_structure(
+            legs_with_qty=active,
+            snapshot=snapshot,
+            window_exps=w_exps,
+            h_days=int(h_val),
+            rules=rules,
+            wave=1,
+            proof="optimal",
+            relaxation_level=0,
+            relaxations=[],
+            has_budget_cap=has_cap,
+            budget_usd=bpr_cap,
+            source_tag=str(fam_tag),
+        )
+        m = s_out["metrics"]
+        if (
+            float(m["bpr"]) <= bpr_cap + 1e-4
+            and float(m["ev_usd"]) > 0.0
+            and min(float(m["plateau_sd"]["down"]), float(m["plateau_sd"]["up"])) >= 0.75
+            and float(m["min_core_vol_pnl"]) > 0.0
+        ):
+            sid = s_out["id"]
+            prev = by_id.get(sid)
+            if prev is None or float(m["j"]) > float(prev["metrics"]["j"]):
+                by_id[sid] = s_out
+
+    out = list(by_id.values())
+    out.sort(key=lambda s: (-float(s["metrics"]["j"]), str(s["id"])))
+    return out
+
+
 def _default_bpr_tiers(spot: float, rules: SolverRules, max_bpr: Optional[float]) -> List[float]:
     if max_bpr is not None:
         cap = float(max_bpr)
@@ -790,86 +951,104 @@ def _default_bpr_tiers(spot: float, rules: SolverRules, max_bpr: Optional[float]
     return sorted({x for x in tiers if x >= float(rules.bpr_min)})
 
 
-def build_milp_frontier_tasks(
+def build_global_milp_candidates(
     snapshot: dict,
     rules: SolverRules,
     max_bpr: Optional[float] = None,
 ) -> List[TentMilpTask]:
-    """Build focused, closer-expiry (2-exp + 3-exp) x hold x BPR-tier x tent-width MILP tasks."""
+    """Build full-curve (window, hold, core_sd, bpr_cap) candidate pool for global Phase-A LP screening."""
     exps = sorted(snapshot["expirations"], key=lambda e: e["expiration"])
     if len(exps) < 2:
         return []
+    exp_by_iso = {str(e["expiration"]): e for e in exps}
 
     s0 = float(snapshot["spot"])
     bpr_tiers = _default_bpr_tiers(s0, rules, max_bpr)[:2]
     base_sd = min(float(rules.plateau_sd), 1.25)
-    sd_tiers = sorted({round(x, 2) for x in (0.9, base_sd) if x >= 0.8})
+    sd_tiers = sorted({round(x, 2) for x in (0.95, base_sd) if x >= 0.8})
     if float(rules.plateau_sd) >= 1.5:
         sd_tiers.append(1.5)
     sd_tiers = sorted(set(sd_tiers))
+    qty_ub_eff = min(int(rules.qty_ub), 2)
 
+    all_w1, all_w2 = milp.generate_wave_windows(snapshot, rules)
+
+    def _select_curve_windows(wins: List[Tuple[str, ...]], max_w: int) -> List[Tuple[str, ...]]:
+        # Filter to liquid windows (back DTE <= 55 if enough exist)
+        liq = [w for w in wins if float(exp_by_iso[w[-1]]["dte_trading"]) <= 55.0]
+        pool = liq if len(liq) >= 4 else list(wins)
+        # Prefer windows spanning at least 4 trading days between front & back
+        spaced = [
+            w for w in pool
+            if float(exp_by_iso[w[-1]]["dte_trading"]) - float(exp_by_iso[w[0]]["dte_trading"]) >= 4.0
+        ]
+        pool = spaced if spaced else pool
+        pool.sort(key=lambda w: (float(exp_by_iso[w[0]]["dte_trading"]), float(exp_by_iso[w[-1]]["dte_trading"]), w))
+        if len(pool) <= max_w:
+            return pool
+        idxs = np.unique(np.linspace(0, len(pool) - 1, max_w, dtype=int))
+        return [pool[int(i)] for i in idxs]
+
+    sel_pairs = _select_curve_windows(all_w1, 16)
+    sel_triples = _select_curve_windows(all_w2, 12) if rules.include_triples else []
+
+    hold_grid = (5, 7, 10, 14, 21)
     tasks: List[TentMilpTask] = []
-    seen_windows: set[Tuple[Tuple[str, ...], int, float, float]] = set()
+    seen: set[Tuple[Tuple[str, ...], int, float, float]] = set()
 
-    hold_grid = [7, 10, 14]
-    for h_val in hold_grid:
-        elig = [e for e in exps if float(e["dte_trading"]) >= h_val + 1.0 - 1e-6 and float(e["dte_trading"]) <= 68.0]
-        if len(elig) < 2:
-            continue
-
-        # Closer, capital-efficient 2-expiry pairs (Wave 1)
-        pairs: List[Tuple[str, str]] = []
-        for t1 in elig[: min(2, len(elig) - 1)]:
-            d1 = float(t1["dte_trading"])
-            rest = [e for e in elig if float(e["dte_trading"]) >= d1 + 7.0]
-            if not rest:
-                rest = [e for e in elig if float(e["dte_trading"]) >= d1 + 3.0]
-            if rest:
-                near = rest[0]
-                pairs.append((str(t1["expiration"]), str(near["expiration"])))
-                if str(t1["expiration"]) == str(elig[0]["expiration"]):
-                    med = min(rest, key=lambda e: abs(float(e["dte_trading"]) - (d1 + 22.0)))
-                    if str(med["expiration"]) != str(near["expiration"]):
-                        pairs.append((str(t1["expiration"]), str(med["expiration"])))
-            if len(pairs) >= 2:
-                break
-
-        # Closer, capital-efficient 3-expiry triples (Wave 1 if include_triples)
-        triples: List[Tuple[str, str, str]] = []
-        if rules.include_triples and len(elig) >= 3:
-            for t1 in elig[: min(2, len(elig) - 2)]:
-                d1 = float(t1["dte_trading"])
-                rest2 = [e for e in elig if float(e["dte_trading"]) >= d1 + 7.0]
-                if not rest2:
-                    continue
-                t2 = rest2[0]
-                d2 = float(t2["dte_trading"])
-                rest3 = [e for e in elig if float(e["dte_trading"]) >= d2 + 7.0]
-                if not rest3:
-                    continue
-                rest3_cap = [e for e in rest3 if float(e["dte_trading"]) <= 48.0] or rest3
-                t3 = min(rest3_cap, key=lambda e: abs(float(e["dte_trading"]) - (d2 + 14.0)))
-                if str(t2["expiration"]) < str(t3["expiration"]):
-                    triples.append((str(t1["expiration"]), str(t2["expiration"]), str(t3["expiration"])))
-                    break
-
-        for w in pairs:
-            for sd in sd_tiers:
-                for bcap in bpr_tiers:
-                    tk = (w, h_val, sd, bcap)
-                    if tk not in seen_windows:
-                        seen_windows.add(tk)
-                        tasks.append(TentMilpTask(wave=1, window=w, hold_days=h_val, core_sd=sd, bpr_cap=bcap))
-        for w in triples:
-            for sd in sd_tiers:
-                for bcap in bpr_tiers:
-                    tk = (w, h_val, sd, bcap)
-                    if tk not in seen_windows:
-                        seen_windows.add(tk)
-                        tasks.append(TentMilpTask(wave=1, window=w, hold_days=h_val, core_sd=sd, bpr_cap=bcap))
-
-    hold_rank = {7: 0, 10: 1, 14: 2}
-    tasks.sort(key=lambda t: (t.wave, hold_rank.get(t.hold_days, 9), t.core_sd, t.bpr_cap, len(t.window), t.window))
+    for wave_num, w_list in ((1, sel_pairs), (2, sel_triples)):
+        for w in w_list:
+            d1 = float(exp_by_iso[w[0]]["dte_trading"])
+            valid_holds = [h for h in hold_grid if float(h) <= d1 - 1.0 + 1e-6]
+            if not valid_holds:
+                continue
+            # Cover up to 3 representative holds per window across the full hold span
+            if len(valid_holds) > 3:
+                h_idxs = np.unique(np.linspace(0, len(valid_holds) - 1, 3, dtype=int))
+                chosen_holds = [valid_holds[int(i)] for i in h_idxs]
+            else:
+                chosen_holds = valid_holds
+            for h_val in chosen_holds:
+                # Primary core_sd tier + upper tier for broad coverage within fast LP screen budget
+                for sd in (sd_tiers[:1] if len(sel_pairs) + len(sel_triples) > 16 else sd_tiers):
+                    for bcap in bpr_tiers:
+                        tk = (w, h_val, sd, bcap)
+                        if tk in seen:
+                            continue
+                        seen.add(tk)
+                        tasks.append(
+                            TentMilpTask(
+                                wave=wave_num,
+                                window=w,
+                                hold_days=h_val,
+                                core_sd=sd,
+                                bpr_cap=bcap,
+                                per_side=8,
+                                qty_ub=qty_ub_eff,
+                            )
+                        )
+    # If wide sd tier exists and pool is small enough, also include it on top pairs
+    if len(sd_tiers) > 1 and len(tasks) < 120:
+        hi_sd = sd_tiers[-1]
+        for w in sel_pairs[:6]:
+            d1 = float(exp_by_iso[w[0]]["dte_trading"])
+            for h_val in (7, 10, 14):
+                if float(h_val) <= d1 - 1.0 + 1e-6:
+                    for bcap in bpr_tiers:
+                        tk = (w, h_val, hi_sd, bcap)
+                        if tk not in seen:
+                            seen.add(tk)
+                            tasks.append(
+                                TentMilpTask(
+                                    wave=1,
+                                    window=w,
+                                    hold_days=h_val,
+                                    core_sd=hi_sd,
+                                    bpr_cap=bcap,
+                                    per_side=8,
+                                    qty_ub=qty_ub_eff,
+                                )
+                            )
     return tasks
 
 
@@ -877,7 +1056,7 @@ def _select_liquid_slice_contracts(
     snapshot: dict,
     window_exps: Tuple[str, ...],
     h_days: int,
-    per_side: int = 6,
+    per_side: int = 8,
 ) -> List[dict]:
     exp_map = {str(e["expiration"]): e for e in snapshot["expirations"]}
     s0 = float(snapshot["spot"])
@@ -908,39 +1087,22 @@ def _select_liquid_slice_contracts(
     return selected
 
 
-def solve_tent_milp_task(
+def _build_tent_lp_and_meta(
     snapshot: dict,
     task: TentMilpTask,
     rules: SolverRules,
     *,
     bpr_cache: Optional[Dict[Any, bpr_mod.BprMatrices]] = None,
-    node_budget: Optional[int] = None,
-    has_budget_cap: bool = False,
-    on_structure: Optional[Callable[[Dict[str, Any]], None]] = None,
-    interrupt_check: Optional[Callable[[], bool]] = None,
-    enumerate_count: int = 2,
-) -> Dict[str, Any]:
-    """Solve one clean Tent-EV-Vol MILP slice with exact lazy BPR stress cuts."""
+) -> Optional[Dict[str, Any]]:
+    """Build exact shared HiGHS LP/MILP formulation for both Phase-A LP screening and Phase-B solve."""
     w_tuple = tuple(sorted(task.window))
     e1_iso = w_tuple[0]
     h_days = int(task.hold_days)
-    budget = int(node_budget if node_budget is not None else min(rules.node_limit, 1200))
-
-    if interrupt_check is not None and interrupt_check():
-        return {
-            "window": list(w_tuple), "hold_days": h_days, "wave": task.wave,
-            "status": "interrupted", "exhausted": False, "interrupted": True,
-            "count": 0, "nodes": 0, "structures": [],
-        }
-
-    contracts = _select_liquid_slice_contracts(snapshot, w_tuple, h_days, per_side=6)
+    per_side = max(4, int(task.per_side))
+    contracts = _select_liquid_slice_contracts(snapshot, w_tuple, h_days, per_side=per_side)
     n = len(contracts)
     if n < 4:
-        return {
-            "window": list(w_tuple), "hold_days": h_days, "wave": task.wave,
-            "status": "infeasible", "exhausted": True, "interrupted": False,
-            "count": 0, "nodes": 0, "structures": [],
-        }
+        return None
 
     exps = sorted(snapshot["expirations"], key=lambda e: e["expiration"])
     exp_t_tr = [float(e["t_tr"]) for e in exps]
@@ -977,7 +1139,7 @@ def solve_tent_milp_task(
         s0, sigma_h, tau_h_tr, tau_h_cal, _Z_MILP_GRID, BETA_S, ETA_CLEAN, delta_v, rules.phi_exit, rules.fee_per_side,
     )
 
-    bpr_key = (w_tuple, round(rules.phi_entry, 6), round(rules.phi_exit, 6), round(rules.fee_per_side, 6), n)
+    bpr_key = (w_tuple, round(rules.phi_entry, 6), round(rules.phi_exit, 6), round(rules.fee_per_side, 6), per_side, n)
     if bpr_cache is not None and bpr_key in bpr_cache:
         bpr_m = bpr_cache[bpr_key]
     else:
@@ -987,18 +1149,27 @@ def solve_tent_milp_task(
         if bpr_cache is not None:
             bpr_cache[bpr_key] = bpr_m
 
+    w_milp = _gaussian_weights(_Z_MILP_GRID, float(rules.rv_iv_ratio))
     bpr_cap = float(task.bpr_cap)
+    qty_ub_eff = max(1, min(int(task.qty_ub), int(rules.qty_ub), 2))
+    has_x = qty_ub_eff >= 2
 
-    # Objective: 70% VOL_CORR EV + 30% VOL_FLAT EV + 0.25*v_min_vol - 0.02*BPR - 0.04*Tail
-    ev_p = 0.70 * (pp[:, :, VOL_CORR] @ _W_MILP) + 0.30 * (pp[:, :, VOL_FLAT] @ _W_MILP)
-    ev_m = 0.70 * (pm[:, :, VOL_CORR] @ _W_MILP) + 0.30 * (pm[:, :, VOL_FLAT] @ _W_MILP)
+    ev_p = 0.70 * (pp[:, :, VOL_CORR] @ w_milp) + 0.30 * (pp[:, :, VOL_FLAT] @ w_milp)
+    ev_m = 0.70 * (pm[:, :, VOL_CORR] @ w_milp) + 0.30 * (pm[:, :, VOL_FLAT] @ w_milp)
 
-    # Pure binary legs: qp[0..n), qm[n..2n), bpr(2n), debit(2n+1), vmin_vol(2n+2), tail(2n+3)
-    i_bpr, i_deb, i_vmin, i_tail = 2 * n, 2 * n + 1, 2 * n + 2, 2 * n + 3
-    num_col = 2 * n + 4
+    if has_x:
+        i_bpr, i_deb, i_vmin, i_tail = 4 * n, 4 * n + 1, 4 * n + 2, 4 * n + 3
+        num_col = 4 * n + 4
+        n_int = 4 * n
+    else:
+        i_bpr, i_deb, i_vmin, i_tail = 2 * n, 2 * n + 1, 2 * n + 2, 2 * n + 3
+        num_col = 2 * n + 4
+        n_int = 2 * n
 
     col_lb = np.zeros(num_col, dtype=np.float64)
     col_ub = np.ones(num_col, dtype=np.float64)
+    if has_x:
+        col_ub[0 : 2 * n] = float(qty_ub_eff)
     col_lb[i_bpr] = float(rules.bpr_min)
     col_ub[i_bpr] = bpr_cap
     col_lb[i_deb] = -INF
@@ -1015,7 +1186,7 @@ def solve_tent_milp_task(
     col_cost[i_bpr] = -0.02
     col_cost[i_tail] = -0.04
 
-    integrality = [highspy.HighsVarType.kInteger] * (2 * n) + [highspy.HighsVarType.kContinuous] * 4
+    integrality = [highspy.HighsVarType.kInteger] * n_int + [highspy.HighsVarType.kContinuous] * 4
     rl: List[float] = []
     ru: List[float] = []
     rs: List[int] = []
@@ -1035,14 +1206,24 @@ def solve_tent_milp_task(
     qm_idx = list(range(n, 2 * n))
     q_all = qp_idx + qm_idx
 
-    # Mutual exclusion: cannot be simultaneously long and short the same contract
-    for i in range(n):
-        _add([i, n + i], [1.0, 1.0], -INF, 1.0)
-
-    # Active leg count: 4..8 (fundamental multi-leg tent range)
     min_l = max(2, min(int(rules.min_legs), 4))
     max_l = max(min_l, min(int(rules.max_legs), 8))
-    _add(q_all, [1.0] * (2 * n), float(min_l), float(max_l))
+
+    if has_x:
+        q_ub_f = float(qty_ub_eff)
+        for i in range(n):
+            _add([i, 2 * n + i], [1.0, -q_ub_f], -INF, 0.0)
+            _add([2 * n + i, i], [1.0, -1.0], -INF, 0.0)
+            _add([n + i, 3 * n + i], [1.0, -q_ub_f], -INF, 0.0)
+            _add([3 * n + i, n + i], [1.0, -1.0], -INF, 0.0)
+            _add([2 * n + i, 3 * n + i], [1.0, 1.0], -INF, 1.0)
+        # Active leg count & total lot symmetry cap
+        _add(list(range(2 * n, 4 * n)), [1.0] * (2 * n), float(min_l), float(max_l))
+        _add(q_all, [1.0] * (2 * n), float(min_l), float(max_l + 2))
+    else:
+        for i in range(n):
+            _add([i, n + i], [1.0, 1.0], -INF, 1.0)
+        _add(q_all, [1.0] * (2 * n), float(min_l), float(max_l))
 
     # C4: 100% Defined Risk at every milestone expiration
     for e_iso in w_tuple:
@@ -1074,7 +1255,8 @@ def solve_tent_milp_task(
     if rules.short_front_theta:
         th_front = [100.0 * float(c["theta_per_td"]) if str(c["expiration"]) == e1_iso else 0.0 for c in contracts]
         _add(q_all, th_front + [-x for x in th_front], 0.0, INF)
-        f_xm = [n + i for i, c in enumerate(contracts) if str(c["expiration"]) == e1_iso]
+        x_base = 3 * n if has_x else n
+        f_xm = [x_base + i for i, c in enumerate(contracts) if str(c["expiration"]) == e1_iso]
         if f_xm:
             _add(f_xm, [1.0] * len(f_xm), 1.0, INF)
 
@@ -1102,9 +1284,16 @@ def solve_tent_milp_task(
     for u in vol_states:
         _add(q_all + [i_bpr], pp[:, _Z_MILP_ATM_IDX, u].tolist() + pm[:, _Z_MILP_ATM_IDX, u].tolist() + [-eps_vol], 0.0, INF)
 
-    # v_min_vol <= PnL(ATM, u)
-    for u in (VOL_FLAT, VOL_CORR, VOL_UP, VOL_DOWN):
-        _add(q_all + [i_vmin], pp[:, _Z_MILP_ATM_IDX, u].tolist() + pm[:, _Z_MILP_ATM_IDX, u].tolist() + [-1.0], 0.0, INF)
+    # Full-core-zone (z = -0.4σ, +0.4σ) vol resilience under VOL_UP and VOL_DOWN
+    if task.relaxation_level == 0:
+        for zi in _Z_MILP_SIDE_CORE_IDX:
+            for u in (VOL_UP, VOL_DOWN):
+                _add(q_all, pp[:, zi, u].tolist() + pm[:, zi, u].tolist(), 0.0, INF)
+
+    # v_min_vol <= PnL(z, u) across all 12 core (z in {-0.4, 0, +0.4}) x (FLAT, CORR, UP, DOWN) points
+    for zi in _Z_MILP_CORE_VOL_IDX:
+        for u in (VOL_FLAT, VOL_CORR, VOL_UP, VOL_DOWN):
+            _add(q_all + [i_vmin], pp[:, zi, u].tolist() + pm[:, zi, u].tolist() + [-1.0], 0.0, INF)
 
     # Soft tail penalty at ±3.0σ, ±3.5σ
     for zi in _MILP_TAIL_IDX:
@@ -1127,12 +1316,105 @@ def solve_tent_milp_task(
     lp.integrality_ = integrality
     lp.sense_ = highspy.ObjSense.kMaximize
 
+    return {
+        "lp": lp,
+        "contracts": contracts,
+        "n": n,
+        "w_tuple": w_tuple,
+        "e1_iso": e1_iso,
+        "h_days": h_days,
+        "bpr_m": bpr_m,
+        "bpr_cap": bpr_cap,
+        "i_bpr": i_bpr,
+        "has_x": has_x,
+    }
+
+
+def screen_tent_window_lp(
+    snapshot: dict,
+    task: TentMilpTask,
+    rules: SolverRules,
+    *,
+    bpr_cache: Optional[Dict[Any, bpr_mod.BprMatrices]] = None,
+    interrupt_check: Optional[Callable[[], bool]] = None,
+) -> Tuple[str, bool, float, Optional[str]]:
+    """Phase-A global LP relaxation screen for one TentMilpTask (never mislabels errors as infeasible)."""
+    if interrupt_check is not None and interrupt_check():
+        return "interrupted", False, float("-inf"), "Interrupted before LP screen"
+    try:
+        meta = _build_tent_lp_and_meta(snapshot, task, rules, bpr_cache=bpr_cache)
+        if meta is None:
+            return "infeasible", False, float("-inf"), "Insufficient liquid contracts"
+        lp_rel = meta["lp"]
+        lp_rel.integrality_ = []
+        h = highspy.Highs()
+        h.setOptionValue("output_flag", False)
+        h.setOptionValue("threads", 1)
+        h.setOptionValue("presolve", "on")
+        milp.attach_interrupt_callback(h, interrupt_check)
+        h.passModel(lp_rel)
+        h.run()
+        status = h.getModelStatus()
+        if status == highspy.HighsModelStatus.kInterrupt:
+            return "interrupted", False, float("-inf"), "LP interrupted"
+        if status in (highspy.HighsModelStatus.kInfeasible, highspy.HighsModelStatus.kUnboundedOrInfeasible):
+            return "infeasible", False, float("-inf"), "LP relaxation infeasible"
+        if status == highspy.HighsModelStatus.kOptimal:
+            obj = float(h.getInfo().objective_function_value)
+            bound_norm = obj / max(float(task.bpr_cap), 1.0)
+            return "optimal", True, bound_norm, None
+        return "solver_error", False, float("-inf"), f"LP status={status}"
+    except Exception as exc:
+        return "solver_error", False, float("-inf"), f"LP exception: {exc}"
+
+
+def solve_tent_milp_task(
+    snapshot: dict,
+    task: TentMilpTask,
+    rules: SolverRules,
+    *,
+    bpr_cache: Optional[Dict[Any, bpr_mod.BprMatrices]] = None,
+    node_budget: Optional[int] = None,
+    has_budget_cap: bool = False,
+    on_structure: Optional[Callable[[Dict[str, Any]], None]] = None,
+    interrupt_check: Optional[Callable[[], bool]] = None,
+    enumerate_count: int = 2,
+) -> Dict[str, Any]:
+    """Solve one clean Tent-EV-Vol MILP slice with ratio legs & exact lazy BPR stress cuts."""
+    w_tuple = tuple(sorted(task.window))
+    e1_iso = w_tuple[0]
+    h_days = int(task.hold_days)
+    budget = int(node_budget if node_budget is not None else min(rules.node_limit, 1500))
+
+    if interrupt_check is not None and interrupt_check():
+        return {
+            "window": list(w_tuple), "hold_days": h_days, "wave": task.wave,
+            "status": "interrupted", "exhausted": False, "interrupted": True,
+            "count": 0, "nodes": 0, "structures": [],
+        }
+
+    meta = _build_tent_lp_and_meta(snapshot, task, rules, bpr_cache=bpr_cache)
+    if meta is None:
+        return {
+            "window": list(w_tuple), "hold_days": h_days, "wave": task.wave,
+            "status": "infeasible", "exhausted": True, "interrupted": False,
+            "count": 0, "nodes": 0, "structures": [],
+        }
+
+    lp = meta["lp"]
+    contracts = meta["contracts"]
+    n = int(meta["n"])
+    bpr_m = meta["bpr_m"]
+    bpr_cap = float(meta["bpr_cap"])
+    i_bpr = int(meta["i_bpr"])
+    has_x = bool(meta["has_x"])
+
     h = highspy.Highs()
     h.setOptionValue("output_flag", False)
     h.setOptionValue("random_seed", int(rules.seed))
     h.setOptionValue("threads", 1)
     h.setOptionValue("presolve", "on")
-    h.setOptionValue("mip_rel_gap", 0.05)
+    h.setOptionValue("mip_rel_gap", 0.04)
     milp.attach_interrupt_callback(h, interrupt_check)
     h.passModel(lp)
 
@@ -1244,7 +1526,10 @@ def solve_tent_milp_task(
                     on_structure(s_out)
 
         # Diversifying no-good cut on active leg support
-        act_cols = [i for i in range(n) if qp[i] > 0] + [n + i for i in range(n) if qm[i] > 0]
+        if has_x:
+            act_cols = [2 * n + i for i in range(n) if qp[i] > 0] + [3 * n + i for i in range(n) if qm[i] > 0]
+        else:
+            act_cols = [i for i in range(n) if qp[i] > 0] + [n + i for i in range(n) if qm[i] > 0]
         if len(act_cols) >= 2:
             h.addRow(-INF, float(len(act_cols) - 2), len(act_cols), np.asarray(act_cols, dtype=np.int32), np.ones(len(act_cols), dtype=np.float64))
         else:

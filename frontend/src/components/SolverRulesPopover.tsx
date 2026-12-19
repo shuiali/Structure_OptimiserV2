@@ -61,6 +61,33 @@ export const SolverRulesPopover: React.FC<SolverRulesPopoverProps> = ({
           </p>
         </div>
 
+        {/* 1b. RV / IV ratio slider */}
+        <div>
+          <div className="mb-1 flex items-center justify-between">
+            <label htmlFor="rv-iv-ratio-slider" className="text-[#A1A9B8]">
+              RV / IV ratio
+            </label>
+            <span className="num font-medium text-[#F2F4F8]">
+              {(rules.rv_iv_ratio ?? 0.85).toFixed(2)}
+            </span>
+          </div>
+          <input
+            id="rv-iv-ratio-slider"
+            type="range"
+            min={0.65}
+            max={1.25}
+            step={0.05}
+            value={rules.rv_iv_ratio ?? 0.85}
+            onChange={(e) =>
+              onChangeRules({ ...rules, rv_iv_ratio: parseFloat(e.target.value) })
+            }
+            className="w-full accent-[#2EE59D]"
+          />
+          <p className="mt-0.5 text-[11px] text-[#6E7687]">
+            0.85 = empirical VRP; 1.00 = risk-neutral
+          </p>
+        </div>
+
         {/* 2. Max BPR input */}
         <div>
           <div className="mb-1 flex items-center justify-between">

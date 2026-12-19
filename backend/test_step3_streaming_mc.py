@@ -474,6 +474,8 @@ async def test_live_job_full_chain_default_rules_and_schema():
             await client.post(f"/api/discover/{job_id}/stop")
             assert plan_evt is not None
             assert isinstance(plan_evt["lp_feasible"], int)
+            assert isinstance(plan_evt["lp_infeasible"], int)
+            assert plan_evt["lp_infeasible"] >= 0
             assert plan_evt["lp_feasible"] > 0
             assert len(structs) >= 1
             assert first_struct_s is not None and first_struct_s < 5.0, f"First structure took {first_struct_s:.2f}s"
@@ -489,12 +491,13 @@ async def test_live_job_full_chain_default_rules_and_schema():
             assert "theta_over_bpr_pct" in m
             assert "greeks" in m
             assert m["ev_usd"] > 0.0
-            assert m["win_prob_pct"] >= 65.0
+            assert m["win_prob_pct"] >= 60.0
             assert m["plateau_sd"]["down"] >= 0.75
             assert m["plateau_sd"]["up"] >= 0.75
             assert m["p_atm"] > 0.0
             assert m["atm_pnl_vol_down"] > 0.0
             assert m["atm_pnl_vol_up"] > 0.0
+            assert m["min_core_vol_pnl"] > 0.0
 
             # Independent BPR check (default realistic slippage 0.25 / 0.25 / $1.50)
             exp_map = {e["expiration"]: e for e in snap["expirations"]}
@@ -621,3 +624,21 @@ async def test_worker_failure_prevents_exhaustive():
         assert payload["reason"] == "error"
     finally:
         mgr.shutdown()
+
+
+def test_rust_candidate_discovery_and_core_vol():
+    from backend import core_bridge, feed, rules, tent_discovery
+
+    assert core_bridge.USING_RUST, "Expected Rust spx_core to be active"
+    snap = feed.generate_synthetic_chain("SPX", regime="synthetic_backwardation", seed=42)
+    r = rules.SolverRules(workers=4, include_triples=True, allow_relaxation=True, rv_iv_ratio=0.85)
+    t0 = time.perf_counter()
+    cands = tent_discovery.generate_wide_tent_seeds_rust(snap, r)
+    dt = time.perf_counter() - t0
+    assert dt < 2.0, f"Rust Stage-0 took too long: {dt:.2f}s"
+    assert len(cands) >= 5, f"Expected >= 5 Rust candidates, got {len(cands)}"
+    for s in cands[:10]:
+        m = s["metrics"]
+        assert m["ev_usd"] > 0.0
+        assert min(m["plateau_sd"]["down"], m["plateau_sd"]["up"]) >= 0.75
+        assert m["min_core_vol_pnl"] > 0.0

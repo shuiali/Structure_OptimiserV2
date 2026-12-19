@@ -108,44 +108,29 @@ def bpr_row_coefficients(
         tau_e1_tr = float(np.min(t_tr))
         tau_e1_cal = float(np.min(t_cal))
 
-    t_rem_tr = np.maximum(0.0, t_tr - tau_e1_tr)
-    t_rem_cal = np.maximum(0.0, t_cal - tau_e1_cal)
-    carry_disc = np.exp(carry * tau_e1_cal)
-
-    n_spots = len(g_stress)
     n_shocks = len(STRESS_SHOCKS)
-    n_stress = n_spots * n_shocks
+    n_stress = len(g_stress) * n_shocks
 
-    # Vectorized batch evaluation across all (g_stress x STRESS_SHOCKS x contracts)
-    spot_grid = np.repeat(g_stress, n_shocks)  # (n_stress,)
-    shock_grid = np.tile(np.asarray(STRESS_SHOCKS, dtype=np.float64), n_spots)  # (n_stress,)
-
-    fwd_mat = (f0[None, :] * spot_grid[:, None]) / (s0 * carry_disc[None, :])
-    iv_mat = np.clip(iv0[None, :] + shock_grid[:, None], 0.04, 2.50)
-
-    k_mat = np.broadcast_to(strikes[None, :], (n_stress, nc))
-    tt_mat = np.broadcast_to(t_rem_tr[None, :], (n_stress, nc))
-    tc_mat = np.broadcast_to(t_rem_cal[None, :], (n_stress, nc))
-    s_mat = np.broadcast_to(spot_grid[:, None], (n_stress, nc))
-    call_mat = np.broadcast_to(is_call[None, :], (n_stress, nc))
-
-    val_flat = core_bridge.black76_batch(
-        fwd_mat.reshape(-1),
-        k_mat.reshape(-1),
-        tt_mat.reshape(-1),
-        tc_mat.reshape(-1),
-        rate,
-        iv_mat.reshape(-1),
-        s_mat.reshape(-1),
-        call_mat.reshape(-1),
-    )[0]
-    val_mat = CONTRACT_MULT * val_flat.reshape(n_stress, nc)
-
-    buy_cost = (CONTRACT_MULT * exec_buy + CONTRACT_MULT * phi_exit * hs + 2.0 * fee_per_side)[None, :]
-    sell_net = (CONTRACT_MULT * exec_sell - CONTRACT_MULT * phi_exit * hs - 2.0 * fee_per_side)[None, :]
-
-    stress_p = val_mat - buy_cost
-    stress_m = sell_net - val_mat
+    stress_p, stress_m = core_bridge.build_bpr_stress(
+        f0=f0,
+        k=strikes,
+        t_tr=t_tr,
+        t_cal=t_cal,
+        iv0=iv0,
+        carry=carry,
+        exec_buy=exec_buy,
+        exec_sell=exec_sell,
+        half_spread=hs,
+        is_call=is_call,
+        g_stress=g_stress,
+        shocks=STRESS_SHOCKS,
+        s0=s0,
+        rate=rate,
+        tau_e1_tr=tau_e1_tr,
+        tau_e1_cal=tau_e1_cal,
+        phi_exit=phi_exit,
+        fee_per_side=fee_per_side,
+    )
 
     # 19 evenly spaced spots in [0.60 * S0, 1.40 * S0] -> 57 coarse rows for MILP seeding
     coarse_targets = np.linspace(0.60 * s0, 1.40 * s0, 19)

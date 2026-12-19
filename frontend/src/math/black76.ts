@@ -322,7 +322,18 @@ export function evaluatePositionAtPoint(
   const effEta = isOptStrat ? 0.0 : eta;
 
   const tauHTr = Math.max(0.0, hDays) / TRADING_DAYS_PER_YEAR;
-  const tauHCal = tauHTr;
+  let frontLeg: EvalLeg | null = null;
+  for (const leg of legs) {
+    if (leg.enabled === false || leg.qty === 0) continue;
+    if (frontLeg === null || leg.t_tr < frontLeg.t_tr) {
+      frontLeg = leg;
+    }
+  }
+  const calPerTr =
+    frontLeg !== null && frontLeg.t_tr > 1e-9 && frontLeg.t_cal > 0
+      ? frontLeg.t_cal / frontLeg.t_tr
+      : 1.0;
+  const tauHCal = tauHTr * calPerTr;
   const lMove = Math.log(Math.max(spotQuery, 1e-9) / Math.max(s0, 1e-9));
 
   let pnlUsd = 0.0;

@@ -1,4 +1,4 @@
-"""Interruptible async job registry, two-phase LP-screened discovery & lossless SSE replay bus."""
+"""Interruptible async job registry, unified Rust + global LP-screened MILP discovery & lossless SSE replay bus."""
 from __future__ import annotations
 
 import asyncio
@@ -8,12 +8,11 @@ from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass, field
 import json
 import multiprocessing
-import tempfile
 import time
 from typing import Any, AsyncIterator, Deque, Dict, List, Optional, Tuple
 import uuid
 
-from backend import clock, milp, scenarios, tent_discovery
+from backend import milp, tent_discovery
 from backend.rules import SolverRules
 
 # Per-worker read-only immutable snapshot and persistent BPR cache (populated via _init_worker).
@@ -28,213 +27,76 @@ def _init_worker(full_snapshot: dict) -> None:
     _WORKER_BPR_CACHE = {}
 
 
-def _memmap_key(e1_iso: str, h_days: int, rules: SolverRules) -> Tuple:
-    return (
-        str(e1_iso),
-        int(h_days),
-        round(float(rules.plateau_sd), 4),
-        round(float(rules.plateau_target_sd), 4),
-        round(float(rules.phi_entry), 6),
-        round(float(rules.phi_exit), 6),
-        round(float(rules.fee_per_side), 6),
+def _task_to_dict(t: tent_discovery.TentMilpTask) -> Dict[str, Any]:
+    return {
+        "wave": int(t.wave),
+        "window": list(t.window),
+        "hold_days": int(t.hold_days),
+        "core_sd": float(t.core_sd),
+        "bpr_cap": float(t.bpr_cap),
+        "per_side": int(t.per_side),
+        "qty_ub": int(t.qty_ub),
+        "relaxation_level": int(t.relaxation_level),
+        "drop_volga": bool(t.drop_volga),
+        "drop_anti": bool(t.drop_anti),
+        "relaxations": list(t.relaxations),
+    }
+
+
+def _dict_to_task(d: Dict[str, Any]) -> tent_discovery.TentMilpTask:
+    return tent_discovery.TentMilpTask(
+        wave=int(d["wave"]),
+        window=tuple(d["window"]),
+        hold_days=int(d["hold_days"]),
+        core_sd=float(d["core_sd"]),
+        bpr_cap=float(d["bpr_cap"]),
+        per_side=int(d.get("per_side", 8)),
+        qty_ub=int(d.get("qty_ub", 2)),
+        relaxation_level=int(d.get("relaxation_level", 0)),
+        drop_volga=bool(d.get("drop_volga", False)),
+        drop_anti=bool(d.get("drop_anti", False)),
+        relaxations=tuple(d.get("relaxations", ())),
     )
 
 
-def _get_worker_scenario_entry(
-    snapshot: dict,
-    e1_iso: str,
-    h_days: int,
-    rules: SolverRules,
-    memmap_meta: Optional[Dict[str, Any]] = None,
-) -> scenarios.ScenarioMatrixCacheEntry:
-    if memmap_meta is not None:
-        return scenarios.load_scenario_entry_from_memmap(snapshot, rules, memmap_meta)
-    return scenarios.get_or_build_scenarios(snapshot, e1_iso, h_days, rules)
-
-
-def worker_screen_window_batch(
-    batch_tasks: List[Tuple[int, Tuple[str, ...], int]],
+def worker_screen_tent_batch(
+    batch_task_dicts: List[Dict[str, Any]],
     rules_dict: Dict[str, Any],
-    max_bpr: Optional[float],
-    memmap_paths_by_key: Dict[Tuple, Dict[str, Any]],
     flag: Any,
 ) -> List[Dict[str, Any]]:
-    """Run Phase-A LP relaxation screening for a batch of (wave, window, hold_days) tasks."""
+    """Run Phase-A LP relaxation screening for a window-grouped batch, reusing _WORKER_BPR_CACHE."""
     if _WORKER_SNAPSHOT is None:
         raise RuntimeError("Worker snapshot not initialized")
     active_rules = SolverRules(**rules_dict)
     snap = _WORKER_SNAPSHOT
     out: List[Dict[str, Any]] = []
 
-    for wave, window_exps, h_days in batch_tasks:
+    for td in batch_task_dicts:
         if flag.value != 0:
             out.append({
-                "wave": int(wave),
-                "window": list(window_exps),
-                "hold_days": int(h_days),
+                "task": td,
                 "lp_status": "interrupted",
                 "feasible": False,
                 "bound": float("-inf"),
                 "certificate": "Interrupted during LP screen",
             })
             continue
-
-        e1_iso = tuple(sorted(window_exps))[0]
-        mm_meta = memmap_paths_by_key.get(_memmap_key(e1_iso, h_days, active_rules))
-        try:
-            scen_entry = _get_worker_scenario_entry(snap, e1_iso, h_days, active_rules, mm_meta)
-            lp_status, feas, bound, cert = milp.screen_window_lp_fast(
-                snapshot=snap,
-                window_exps=window_exps,
-                h_days=h_days,
-                rules=active_rules,
-                max_bpr=max_bpr,
-                scen_entry=scen_entry,
-                bpr_cache=_WORKER_BPR_CACHE,
-                interrupt_check=lambda: flag.value != 0,
-            )
-            out.append({
-                "wave": int(wave),
-                "window": list(window_exps),
-                "hold_days": int(h_days),
-                "lp_status": lp_status,
-                "feasible": bool(feas),
-                "bound": float(bound),
-                "certificate": cert,
-            })
-        except Exception as exc:
-            out.append({
-                "wave": int(wave),
-                "window": list(window_exps),
-                "hold_days": int(h_days),
-                "lp_status": "solver_error",
-                "feasible": False,
-                "bound": float("-inf"),
-                "certificate": f"LP worker error: {exc}",
-            })
-    return out
-
-
-def worker_solve_window(
-    snapshot: Optional[dict],
-    window_exps: Tuple[str, ...],
-    h_days: int,
-    wave: int,
-    rules_dict: Dict[str, Any],
-    max_bpr: Optional[float],
-    relaxation_level: int,
-    flag: Any,
-    memmap_paths: Optional[Dict[str, Any]] = None,
-    struct_queue: Any = None,
-    lp_prescreened: bool = False,
-    relaxations: Optional[List[Dict[str, Any]]] = None,
-    node_budget: Optional[int] = None,
-    incumbent_batch_limit: Optional[int] = None,
-    max_improving_sols: Optional[int] = None,
-) -> Dict[str, Any]:
-    """Top-level spawn-safe worker entrypoint for solving one (window, hold_days) task."""
-    if flag.value != 0:
-        return {
-            "window": list(window_exps),
-            "hold_days": int(h_days),
-            "wave": int(wave),
-            "status": "interrupted",
-            "exhausted": False,
-            "interrupted": True,
-            "count": 0,
-            "nodes": 0,
-            "lazy_bpr_cuts": 0,
-            "verifier_rejected": 0,
-            "structures": [],
-        }
-
-    snap = snapshot if snapshot is not None else _WORKER_SNAPSHOT
-    if snap is None:
-        raise RuntimeError("Worker snapshot not available")
-
-    active_rules = SolverRules(**rules_dict)
-    w_tuple = tuple(sorted(window_exps))
-    e1_iso = w_tuple[0]
-    scen_entry = _get_worker_scenario_entry(snap, e1_iso, h_days, active_rules, memmap_paths)
-
-    bundle = milp.build_window_model(
-        snapshot=snap,
-        window_exps=w_tuple,
-        h_days=h_days,
-        rules=active_rules,
-        max_bpr=max_bpr,
-        scen_entry=scen_entry,
-        bpr_cache=_WORKER_BPR_CACHE if _WORKER_SNAPSHOT is not None else None,
-    )
-
-    if not lp_prescreened:
-        lp_status, feas, _bound, cert = milp.screen_window_lp_status(
-            bundle,
-            active_rules,
+        task = _dict_to_task(td)
+        lp_status, feas, bound, cert = tent_discovery.screen_tent_window_lp(
+            snapshot=snap,
+            task=task,
+            rules=active_rules,
+            bpr_cache=_WORKER_BPR_CACHE,
             interrupt_check=lambda: flag.value != 0,
         )
-        if flag.value != 0 or lp_status == "interrupted":
-            return {
-                "window": list(w_tuple),
-                "hold_days": int(h_days),
-                "wave": int(wave),
-                "status": "interrupted",
-                "exhausted": False,
-                "interrupted": True,
-                "count": 0,
-                "nodes": 0,
-                "lazy_bpr_cuts": 0,
-                "verifier_rejected": 0,
-                "structures": [],
-            }
-        if lp_status == "solver_error":
-            return {
-                "window": list(w_tuple),
-                "hold_days": int(h_days),
-                "wave": int(wave),
-                "status": "solver_error",
-                "exhausted": False,
-                "interrupted": False,
-                "count": 0,
-                "nodes": 0,
-                "lazy_bpr_cuts": 0,
-                "verifier_rejected": 0,
-                "certificate": cert,
-                "structures": [],
-            }
-        if not feas:
-            return {
-                "window": list(w_tuple),
-                "hold_days": int(h_days),
-                "wave": int(wave),
-                "status": "infeasible_lp",
-                "exhausted": True,
-                "interrupted": False,
-                "count": 0,
-                "nodes": 0,
-                "lazy_bpr_cuts": 0,
-                "verifier_rejected": 0,
-                "certificate": cert,
-                "structures": [],
-            }
-
-    def _on_struct(s: Dict[str, Any]) -> None:
-        if struct_queue is not None and flag.value == 0:
-            struct_queue.put(s)
-
-    return milp.enumerate_window(
-        bundle=bundle,
-        rules=active_rules,
-        wave=wave,
-        relaxation_level=relaxation_level,
-        on_structure=_on_struct if struct_queue is not None else None,
-        interrupt_check=lambda: flag.value != 0,
-        relaxations=relaxations,
-        node_budget=node_budget,
-        has_budget_cap=max_bpr is not None,
-        incumbent_batch_limit=incumbent_batch_limit,
-        max_improving_sols=max_improving_sols,
-    )
+        out.append({
+            "task": td,
+            "lp_status": lp_status,
+            "feasible": bool(feas),
+            "bound": float(bound),
+            "certificate": cert,
+        })
+    return out
 
 
 def worker_solve_tent_milp(
@@ -246,7 +108,7 @@ def worker_solve_tent_milp(
     node_budget: Optional[int] = None,
     enumerate_count: int = 2,
 ) -> Dict[str, Any]:
-    """Top-level spawn-safe worker for one wide-tent vol-agnostic multi-expiry MILP task."""
+    """Top-level spawn-safe worker for one wide-tent vol-resilient ratio-capable MILP task."""
     if _WORKER_SNAPSHOT is None:
         raise RuntimeError("Worker snapshot not initialized")
     if flag.value != 0:
@@ -265,17 +127,7 @@ def worker_solve_tent_milp(
         }
 
     active_rules = SolverRules(**rules_dict)
-    task = tent_discovery.TentMilpTask(
-        wave=int(task_dict["wave"]),
-        window=tuple(task_dict["window"]),
-        hold_days=int(task_dict["hold_days"]),
-        core_sd=float(task_dict["core_sd"]),
-        bpr_cap=float(task_dict["bpr_cap"]),
-        relaxation_level=int(task_dict.get("relaxation_level", 0)),
-        drop_volga=bool(task_dict.get("drop_volga", False)),
-        drop_anti=bool(task_dict.get("drop_anti", False)),
-        relaxations=tuple(task_dict.get("relaxations", ())),
-    )
+    task = _dict_to_task(task_dict)
 
     def _on_struct(s: Dict[str, Any]) -> None:
         if struct_queue is not None and flag.value == 0:
@@ -318,10 +170,6 @@ class DiscoveryJob:
     created_at: float = field(default_factory=time.monotonic)
     run_generation: int = 1
 
-    # Shared scenario memmap state
-    memmap_dir: Optional[tempfile.TemporaryDirectory] = None
-    memmap_index: Dict[Tuple, Dict[str, Any]] = field(default_factory=dict)
-
     # Event bus state
     next_event_id: int = 1
     replay_buffer: Deque[Tuple[int, str, str]] = field(default_factory=lambda: deque(maxlen=5000))
@@ -334,6 +182,7 @@ class DiscoveryJob:
     resume_event: asyncio.Event = field(default_factory=asyncio.Event)
     pending: Deque[_WindowTask] = field(default_factory=deque)
     node_limit_tasks: List[_WindowTask] = field(default_factory=list)
+    enumerate_count: int = 2
 
     # Results & telemetry
     by_id: Dict[str, Dict[str, Any]] = field(default_factory=dict)
@@ -358,23 +207,43 @@ def _format_sse(event_id: int, event_name: str, data_json: str) -> str:
     return f"id: {event_id}\nevent: {event_name}\ndata: {data_json}\n\n"
 
 
+def _diversify_structures(items: List[Dict[str, Any]], cap: int = 40) -> List[Dict[str, Any]]:
+    by_family: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    for s in items:
+        by_family[str(s.get("source_tag", "seed"))].append(s)
+    for fam_list in by_family.values():
+        fam_list.sort(key=lambda x: (-float(x["metrics"]["j"]), str(x["id"])))
+    out: List[Dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    fam_keys = sorted(by_family.keys(), key=lambda fk: -float(by_family[fk][0]["metrics"]["j"]))
+    round_idx = 0
+    while len(out) < cap:
+        added_any = False
+        for fk in fam_keys:
+            if round_idx < len(by_family[fk]):
+                cand = by_family[fk][round_idx]
+                cid = str(cand["id"])
+                if cid not in seen_ids:
+                    seen_ids.add(cid)
+                    out.append(cand)
+                    added_any = True
+                    if len(out) >= cap:
+                        break
+        if not added_any:
+            break
+        round_idx += 1
+    out.sort(key=lambda x: (-float(x["metrics"]["j"]), str(x["id"])))
+    return out
+
+
 class DiscoveryJobManager:
-    """Manages async MILP discovery jobs with two-phase LP screening, memmaps & lossless SSE."""
+    """Manages unified Rust Stage-0 + global LP-screened progressive-deepening MILP jobs & lossless SSE."""
 
     def __init__(self) -> None:
         self._mp_ctx = multiprocessing.get_context("spawn")
         self._manager = self._mp_ctx.Manager()
         self._jobs: Dict[str, DiscoveryJob] = {}
         atexit.register(self.shutdown)
-
-    def _cleanup_job_memmaps(self, job: DiscoveryJob) -> None:
-        if job.memmap_dir is not None:
-            try:
-                job.memmap_dir.cleanup()
-            except Exception:
-                pass
-            job.memmap_dir = None
-        job.memmap_index.clear()
 
     def _ensure_executor(self, job: DiscoveryJob, workers: int) -> ProcessPoolExecutor:
         if job.executor is None:
@@ -398,7 +267,6 @@ class DiscoveryJobManager:
                 except Exception:
                     pass
                 job.executor = None
-            self._cleanup_job_memmaps(job)
         try:
             self._manager.shutdown()
         except Exception:
@@ -426,7 +294,6 @@ class DiscoveryJobManager:
         elapsed_since = now - job.last_structure_emit
         if elapsed_since < 0.05 and job.last_structure_emit > 0.0:
             rem = min(0.05 - elapsed_since, 0.05)
-            # Sleep in short slices so pause/stop aborts well under 150ms.
             deadline = now + rem
             while time.monotonic() < deadline:
                 if job.flag.value != 0 or job.state != "running":
@@ -477,6 +344,7 @@ class DiscoveryJobManager:
             and job.failed_windows == 0
             and job.interrupted_windows == 0
             and len(job.pending) == 0
+            and len(job.node_limit_tasks) == 0
             and job.state != "stopped"
         )
         if override_reason is not None:
@@ -561,7 +429,6 @@ class DiscoveryJobManager:
         if job.executor is not None:
             job.executor.shutdown(wait=False, cancel_futures=True)
             job.executor = None
-        self._cleanup_job_memmaps(job)
         return {"state": "stopped"}
 
     async def dig_deeper(self, job_id: str) -> Dict[str, Any]:
@@ -572,6 +439,7 @@ class DiscoveryJobManager:
         job.node_limit_tasks.clear()
         new_node_limit = int(job.rules.node_limit) * 5
         job.rules = job.rules.model_copy(update={"node_limit": new_node_limit})
+        job.enumerate_count = 5
         job.run_generation += 1
         # Strip stale done events from replay buffer so newly attached EventSource does not close immediately.
         job.replay_buffer = deque(
@@ -586,6 +454,19 @@ class DiscoveryJobManager:
         job.resume_event.set()
 
         for t in requeued:
+            if t.tent_task is not None:
+                widened = dict(t.tent_task)
+                widened["per_side"] = 14
+                t = _WindowTask(
+                    wave=t.wave,
+                    window=t.window,
+                    hold_days=t.hold_days,
+                    relaxation_level=t.relaxation_level,
+                    lp_bound=t.lp_bound,
+                    lp_prescreened=t.lp_prescreened,
+                    relaxations=list(t.relaxations),
+                    tent_task=widened,
+                )
             job.pending.append(t)
 
         if requeued:
@@ -644,7 +525,6 @@ class DiscoveryJobManager:
         last_sent = int(last_event_id) if last_event_id is not None else 0
 
         try:
-            # Replay buffered events strictly > last_event_id
             snapshot_buf = list(job.replay_buffer)
             if last_sent > 0 and snapshot_buf and snapshot_buf[0][0] > last_sent + 1:
                 resync_json = json.dumps(
@@ -663,7 +543,6 @@ class DiscoveryJobManager:
                     if evt_name == "done":
                         return
 
-            # Stream live events with comment keepalive heartbeat (does not pollute replay buffer or IDs)
             while True:
                 try:
                     eid, evt_name, data_json = await asyncio.wait_for(q.get(), timeout=10.0)
@@ -700,99 +579,33 @@ class DiscoveryJobManager:
             return
         final_list = [
             tent_discovery.evaluate_structure_across_holds_tent(s, job.snapshot, job.rules)
-            if "source_tag" in s
-            else milp._evaluate_structure_across_holds(s, job.snapshot, job.rules)
             for s in job.by_id.values()
         ]
         final_list.sort(key=lambda s: (-float(s["metrics"]["j"]), str(s["id"])))
         job.final_structures = final_list
         job.result_hash = milp.compute_result_hash(final_list)
 
-    def _build_wave_tasks(
+    async def _screen_tent_tasks_phase_a(
         self,
         job: DiscoveryJob,
-        wave_num: int,
-        windows: List[Tuple[str, ...]],
-        relax_level: int,
-        relaxations: List[Dict[str, Any]],
-    ) -> List[_WindowTask]:
-        exp_by_iso = {str(e["expiration"]): e for e in job.snapshot["expirations"]}
-        tasks: List[_WindowTask] = []
-        for w in windows:
-            tdays_e1 = float(exp_by_iso[w[0]]["dte_trading"])
-            for h_val in clock.HOLD_GRID:
-                if float(h_val) <= tdays_e1 - 1.0 + 1e-9:
-                    tasks.append(
-                        _WindowTask(
-                            wave=wave_num,
-                            window=w,
-                            hold_days=int(h_val),
-                            relaxation_level=relax_level,
-                            relaxations=list(relaxations),
-                        )
-                    )
-        return tasks
-
-    def _prepare_scenario_memmaps_sync(
-        self,
-        job: DiscoveryJob,
-        tasks: List[_WindowTask],
+        candidates: List[tent_discovery.TentMilpTask],
         active_rules: SolverRules,
-    ) -> None:
-        if not tasks:
-            return
-        if job.memmap_dir is None:
-            job.memmap_dir = tempfile.TemporaryDirectory(prefix=f"spx_mm_{job.job_id}_")
-        mm_dir = job.memmap_dir.name
-        seen: set[Tuple] = set()
-        for t in tasks:
-            if job.flag.value == 2:
-                return
-            e1_iso = t.window[0]
-            mk = _memmap_key(e1_iso, t.hold_days, active_rules)
-            if mk in seen or mk in job.memmap_index:
-                continue
-            seen.add(mk)
-            entry = scenarios.get_or_build_scenarios(job.snapshot, e1_iso, t.hold_days, active_rules)
-            job.memmap_index[mk] = scenarios.export_scenario_memmap(entry, mm_dir)
-
-    async def _screen_tasks_phase_a(
-        self,
-        job: DiscoveryJob,
-        tasks: List[_WindowTask],
-        active_rules: SolverRules,
-        *,
-        emit_progress: bool = True,
-    ) -> Tuple[List[_WindowTask], int, int, int]:
-        """Run global Phase-A LP screening in parallel with shared scenario memmaps."""
-        if not tasks:
-            return [], 0, 0, 0
-
-        await asyncio.to_thread(self._prepare_scenario_memmaps_sync, job, tasks, active_rules)
-        if job.flag.value == 2:
-            return [], 0, 0, 0
+    ) -> Tuple[List[_WindowTask], int, int]:
+        """Run global Phase-A LP screening in parallel across workers, returning feasible tasks sorted by bound."""
+        if not candidates:
+            return [], 0, 0
 
         loop = asyncio.get_running_loop()
         executor = self._ensure_executor(job, active_rules.workers)
         rules_dict = active_rules.model_dump()
 
-        # Group tasks by window so each worker builds/reuses BPR matrices once per window.
-        by_window: Dict[Tuple[int, Tuple[str, ...]], List[Tuple[int, Tuple[str, ...], int]]] = defaultdict(list)
-        task_lookup: Dict[Tuple[int, Tuple[str, ...], int], _WindowTask] = {}
-        for t in tasks:
-            key = (t.wave, t.window, t.hold_days)
-            by_window[(t.wave, t.window)].append(key)
-            task_lookup[key] = t
+        # Group by window so each worker builds/reuses BPR matrices once per window
+        by_window: Dict[Tuple[str, ...], List[Dict[str, Any]]] = defaultdict(list)
+        for t in candidates:
+            by_window[t.window].append(_task_to_dict(t))
 
-        batches = list(by_window.values())
-        mm_for_batch: Dict[Tuple, Dict[str, Any]] = {}
-        for t in tasks:
-            mk = _memmap_key(t.window[0], t.hold_days, active_rules)
-            if mk in job.memmap_index:
-                mm_for_batch[mk] = job.memmap_index[mk]
-
-        pending_batches: Deque[List[Tuple[int, Tuple[str, ...], int]]] = deque(batches)
-        in_flight: Dict[asyncio.Future, List[Tuple[int, Tuple[str, ...], int]]] = {}
+        pending_batches: Deque[List[Dict[str, Any]]] = deque(by_window.values())
+        in_flight: Dict[asyncio.Future, List[Dict[str, Any]]] = {}
         feasible: List[_WindowTask] = []
         infeasible_count = 0
         error_count = 0
@@ -800,52 +613,25 @@ class DiscoveryJobManager:
         while pending_batches or in_flight:
             if job.flag.value == 2:
                 break
-            if job.state == "paused":
-                if in_flight:
-                    done_futs, _ = await asyncio.wait(
-                        in_flight.keys(),
-                        return_when=asyncio.FIRST_COMPLETED,
-                    )
-                    for fut in done_futs:
-                        batch = in_flight.pop(fut)
-                        pending_batches.appendleft(batch)
-                else:
-                    await job.resume_event.wait()
-                continue
-
             while pending_batches and len(in_flight) < active_rules.workers and job.flag.value == 0:
                 batch = pending_batches.popleft()
-                batch_mm = {}
-                for _bw, bwin, bh in batch:
-                    bmk = _memmap_key(bwin[0], bh, active_rules)
-                    if bmk in mm_for_batch:
-                        batch_mm[bmk] = mm_for_batch[bmk]
                 fut = loop.run_in_executor(
                     executor,
-                    worker_screen_window_batch,
+                    worker_screen_tent_batch,
                     batch,
                     rules_dict,
-                    job.max_bpr,
-                    batch_mm,
                     job.flag,
                 )
                 in_flight[fut] = batch
 
             if not in_flight:
-                continue
+                break
 
             done_futs, _ = await asyncio.wait(
                 in_flight.keys(),
                 timeout=0.05,
                 return_when=asyncio.FIRST_COMPLETED,
             )
-            if emit_progress and not done_futs and (time.monotonic() - job.last_progress_emit) >= 1.0:
-                first_batch = next(iter(in_flight.values()))
-                self._emit_progress(
-                    job,
-                    current={"window": list(first_batch[0][1]), "hold_days": first_batch[0][2]},
-                )
-
             for fut in done_futs:
                 batch = in_flight.pop(fut)
                 if job.flag.value == 2:
@@ -862,72 +648,74 @@ class DiscoveryJobManager:
                     )
                     continue
 
-                requeue_items: List[Tuple[int, Tuple[str, ...], int]] = []
-                for item in results:
-                    lp_st = str(item["lp_status"])
-                    w_tup = tuple(item["window"])
-                    t_key = (int(item["wave"]), w_tup, int(item["hold_days"]))
-                    if lp_st == "interrupted" or job.flag.value == 1:
-                        requeue_items.append(t_key)
-                        continue
-                    if item["feasible"]:
-                        t_obj = task_lookup[t_key]
-                        t_obj.lp_bound = float(item["bound"])
-                        t_obj.lp_prescreened = True
-                        feasible.append(t_obj)
-                    elif lp_st == "solver_error":
+                for r in results:
+                    st = r["lp_status"]
+                    td = r["task"]
+                    if st == "interrupted":
+                        job.interrupted_windows += 1
+                    elif st == "solver_error":
                         error_count += 1
                         job.failed_windows += 1
-                        job.certificates.append({
-                            "window": list(w_tup),
-                            "hold_days": int(item["hold_days"]),
-                            "wave": int(item["wave"]),
-                            "status": "solver_error",
-                            "certificate": item["certificate"],
-                        })
+                        self._emit(
+                            job,
+                            "error",
+                            {
+                                "code": "lp_solver_error",
+                                "message": str(r.get("certificate") or "LP solver error"),
+                                "recoverable": True,
+                            },
+                        )
+                    elif r["feasible"]:
+                        feasible.append(
+                            _WindowTask(
+                                wave=int(td["wave"]),
+                                window=tuple(td["window"]),
+                                hold_days=int(td["hold_days"]),
+                                relaxation_level=int(td.get("relaxation_level", 0)),
+                                lp_bound=float(r["bound"]),
+                                lp_prescreened=True,
+                                relaxations=list(td.get("relaxations", [])),
+                                tent_task=td,
+                            )
+                        )
                     else:
                         infeasible_count += 1
                         job.windows_infeasible_lp += 1
                         job.certificates.append({
-                            "window": list(w_tup),
-                            "hold_days": int(item["hold_days"]),
-                            "wave": int(item["wave"]),
+                            "window": list(td["window"]),
+                            "hold_days": int(td["hold_days"]),
+                            "wave": int(td["wave"]),
                             "status": "infeasible_lp",
-                            "certificate": item["certificate"],
+                            "certificate": r.get("certificate"),
                         })
-                if requeue_items:
-                    pending_batches.appendleft(requeue_items)
 
-        # Deterministic descending LP-bound prioritization
-        feasible.sort(key=lambda t: (t.wave, -round(t.lp_bound, 6), t.window, t.hold_days))
-        return feasible, len(feasible), infeasible_count, error_count
+        feasible.sort(key=lambda t: (-float(t.lp_bound), t.wave, t.window, t.hold_days))
+        return feasible, infeasible_count, error_count
 
     async def _drain_struct_queue(self, job: DiscoveryJob) -> None:
-        while job.struct_queue is not None and job.flag.value == 0 and job.state == "running":
+        if job.struct_queue is None:
+            return
+        while True:
             try:
                 s = job.struct_queue.get_nowait()
             except Exception:
                 break
+            if job.flag.value != 0 or job.state != "running":
+                continue
             sid = s["id"]
             prev = job.by_id.get(sid)
             if prev is None or float(s["metrics"]["j"]) > float(prev["metrics"]["j"]):
                 job.by_id[sid] = s
                 await self._emit_structure_throttled(job, s)
-                self._emit_progress(
-                    job,
-                    current={"window": list(s["window"]), "hold_days": int(s["best_hold_days"])},
-                )
 
     async def _drain_queue(
         self,
         job: DiscoveryJob,
         active_rules: SolverRules,
         *,
-        node_budget: Optional[int] = None,
-        incumbent_batch_limit: Optional[int] = None,
-        max_improving_sols: Optional[int] = None,
-        capture_incomplete_to: Optional[List[_WindowTask]] = None,
-        emit_wave_start: bool = True,
+        node_budget: int,
+        enumerate_count: int = 2,
+        emit_wave_start: bool = False,
     ) -> None:
         loop = asyncio.get_running_loop()
         executor = self._ensure_executor(job, active_rules.workers)
@@ -989,31 +777,9 @@ class DiscoveryJobManager:
                             job.flag,
                             job.struct_queue,
                             node_budget,
-                            2,
+                            enumerate_count,
                         )
-                    else:
-                        mk = _memmap_key(task_obj.window[0], task_obj.hold_days, active_rules)
-                        mm_meta = job.memmap_index.get(mk)
-                        fut = loop.run_in_executor(
-                            executor,
-                            worker_solve_window,
-                            None,
-                            task_obj.window,
-                            task_obj.hold_days,
-                            task_obj.wave,
-                            rules_dict,
-                            job.max_bpr,
-                            task_obj.relaxation_level,
-                            job.flag,
-                            mm_meta,
-                            job.struct_queue,
-                            task_obj.lp_prescreened,
-                            task_obj.relaxations,
-                            node_budget,
-                            incumbent_batch_limit,
-                            max_improving_sols,
-                        )
-                    in_flight[fut] = task_obj
+                        in_flight[fut] = task_obj
 
                 if not in_flight:
                     continue
@@ -1075,9 +841,6 @@ class DiscoveryJobManager:
                             await self._emit_structure_throttled(job, s)
 
                     if status_raw == "node_limit":
-                        if capture_incomplete_to is not None:
-                            capture_incomplete_to.append(task_obj)
-                            continue
                         job.windows_done += 1
                         job.node_limit_windows += 1
                         job.node_limit_tasks.append(task_obj)
@@ -1095,17 +858,10 @@ class DiscoveryJobManager:
                                 "recoverable": True,
                             },
                         )
-                    elif status_raw == "infeasible_lp":
+                    elif status_raw == "infeasible":
                         job.windows_done += 1
                         job.windows_infeasible_lp += 1
-                        win_status = "infeasible_lp"
-                        job.certificates.append({
-                            "window": list(task_obj.window),
-                            "hold_days": task_obj.hold_days,
-                            "wave": task_obj.wave,
-                            "status": "infeasible_lp",
-                            "certificate": res.get("certificate"),
-                        })
+                        win_status = "infeasible"
                     elif status_raw == "interrupted":
                         job.interrupted_windows += 1
                         win_status = "interrupted"
@@ -1133,60 +889,13 @@ class DiscoveryJobManager:
                 job.executor.shutdown(wait=False, cancel_futures=True)
                 job.executor = None
 
-    async def _run_phase_b_staged(
-        self,
-        job: DiscoveryJob,
-        feasible_tasks: List[_WindowTask],
-        active_rules: SolverRules,
-    ) -> None:
-        if not feasible_tasks or job.flag.value == 2:
-            return
-        fast_budget = int(active_rules.fast_first_pass_nodes)
-        full_budget = int(active_rules.node_limit)
-
-        if full_budget > fast_budget:
-            stage2_tasks: List[_WindowTask] = []
-            job.pending.extend(feasible_tasks)
-            await self._drain_queue(
-                job,
-                active_rules,
-                node_budget=fast_budget,
-                incumbent_batch_limit=1,
-                max_improving_sols=1,
-                capture_incomplete_to=stage2_tasks,
-                emit_wave_start=True,
-            )
-            if job.flag.value == 2 or not stage2_tasks:
-                return
-            job.pending.extend(stage2_tasks)
-            await self._drain_queue(
-                job,
-                active_rules,
-                node_budget=full_budget,
-                incumbent_batch_limit=None,
-                max_improving_sols=None,
-                capture_incomplete_to=None,
-                emit_wave_start=False,
-            )
-        else:
-            job.pending.extend(feasible_tasks)
-            await self._drain_queue(
-                job,
-                active_rules,
-                node_budget=full_budget,
-                incumbent_batch_limit=None,
-                max_improving_sols=None,
-                capture_incomplete_to=None,
-                emit_wave_start=True,
-            )
-
     async def _run_remaining_queue(self, job: DiscoveryJob) -> None:
         try:
             await self._drain_queue(
                 job,
                 job.rules,
                 node_budget=int(job.rules.node_limit),
-                incumbent_batch_limit=None,
+                enumerate_count=job.enumerate_count,
                 emit_wave_start=True,
             )
             if job.flag.value == 2:
@@ -1217,76 +926,78 @@ class DiscoveryJobManager:
             )
 
             base_rules = job.rules
-            tent_tasks = tent_discovery.build_milp_frontier_tasks(snap, base_rules, job.max_bpr)
-            if not base_rules.include_triples:
-                tent_tasks = [t for t in tent_tasks if len(t.window) == 2]
+            candidates = tent_discovery.build_global_milp_candidates(snap, base_rules, job.max_bpr)
             if job.flag.value == 2:
                 return
 
-            w1_count = len({t.window for t in tent_tasks if t.wave == 1})
-            w2_count = len({t.window for t in tent_tasks if t.wave == 2})
+            # Run Rust full-chain Stage-0 discovery & global Phase-A LP screening concurrently
+            seeds, screen_res = await asyncio.gather(
+                asyncio.to_thread(
+                    tent_discovery.generate_wide_tent_seeds_rust,
+                    snap,
+                    base_rules,
+                    job.max_bpr,
+                    lambda: job.flag.value != 0,
+                ),
+                self._screen_tent_tasks_phase_a(job, candidates, base_rules),
+            )
+            if job.flag.value == 2:
+                return
+
+            feasible_tasks, lp_infeasible_count, _lp_error_count = screen_res
+
+            # Select Pass-1 active queue: top 32 highest-LP-bound slices, preserving 2-exp & 3-exp coverage
+            pass1_tasks: List[_WindowTask] = []
+            deferred_tasks: List[_WindowTask] = []
+            if len(feasible_tasks) <= 32:
+                pass1_tasks = list(feasible_tasks)
+            else:
+                if base_rules.include_triples:
+                    w1_f = [t for t in feasible_tasks if t.wave == 1]
+                    w2_f = [t for t in feasible_tasks if t.wave == 2]
+                    take_w2 = w2_f[: min(10, len(w2_f))]
+                    take_w2_ids = {id(t) for t in take_w2}
+                    take_w1 = w1_f[: max(0, 32 - len(take_w2))]
+                    picked_ids = {id(t) for t in take_w1} | take_w2_ids
+                    # Fill remaining slots if w1 had fewer than allocated
+                    for t in feasible_tasks:
+                        if len(picked_ids) >= 32:
+                            break
+                        if id(t) not in picked_ids:
+                            picked_ids.add(id(t))
+                    pass1_tasks = [t for t in feasible_tasks if id(t) in picked_ids]
+                    deferred_tasks = [t for t in feasible_tasks if id(t) not in picked_ids]
+                else:
+                    pass1_tasks = feasible_tasks[:32]
+                    deferred_tasks = feasible_tasks[32:]
+
+            if deferred_tasks:
+                job.node_limit_tasks.extend(deferred_tasks)
+
+            w1_count = len({t.window for t in candidates if t.wave == 1})
+            w2_count = len({t.window for t in candidates if t.wave == 2})
             self._emit(
                 job,
                 "plan",
                 {
                     "wave1_windows": w1_count,
                     "wave2_windows": w2_count,
-                    "holds": len({t.hold_days for t in tent_tasks}) or 1,
-                    "lp_feasible": len(tent_tasks),
-                    "lp_infeasible": 0,
+                    "holds": len({t.hold_days for t in candidates}) or 1,
+                    "lp_feasible": len(feasible_tasks),
+                    "lp_infeasible": lp_infeasible_count,
                 },
             )
 
             self._emit(
                 job,
                 "wave_start",
-                {"wave": 1, "label": "Wide-Tent Discovery", "windows": len(tent_tasks)},
+                {"wave": 1, "label": "Rust + LP-Ranked MILP", "windows": len(pass1_tasks)},
             )
-            job.windows_total = len(tent_tasks)
+            job.windows_total = len(pass1_tasks)
             self._emit_progress(job, force=True)
 
-            # Track 0: Ultra-fast (<0.5s) multi-expiry wide-tent, vol-agnostic seeds
-            while job.state == "paused" and job.flag.value != 2:
-                await job.resume_event.wait()
-            if job.flag.value == 2:
-                return
-
-            seeds = await asyncio.to_thread(
-                tent_discovery.generate_wide_tent_seeds,
-                snap,
-                base_rules,
-                job.max_bpr,
-                lambda: job.flag.value != 0,
-            )
-            if job.flag.value == 2:
-                return
-            # Select up to 30 best diverse seeds across all families so Track 0 streams in <1.5s
-            by_family: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
-            for s in seeds:
-                by_family[str(s.get("source_tag", "seed"))].append(s)
-            for fam_list in by_family.values():
-                fam_list.sort(key=lambda x: (-float(x["metrics"]["j"]), str(x["id"])))
-            top_seeds: List[Dict[str, Any]] = []
-            seen_seed_ids: set[str] = set()
-            fam_keys = sorted(by_family.keys(), key=lambda fk: -float(by_family[fk][0]["metrics"]["j"]))
-            round_idx = 0
-            while len(top_seeds) < 30:
-                added_any = False
-                for fk in fam_keys:
-                    if round_idx < len(by_family[fk]):
-                        cand = by_family[fk][round_idx]
-                        cid = str(cand["id"])
-                        if cid not in seen_seed_ids:
-                            seen_seed_ids.add(cid)
-                            top_seeds.append(cand)
-                            added_any = True
-                            if len(top_seeds) >= 30:
-                                break
-                if not added_any:
-                    break
-                round_idx += 1
-            top_seeds.sort(key=lambda x: (-float(x["metrics"]["j"]), str(x["id"])))
-
+            # Stream diversified Stage-0 Rust wide-tent, vol-resilient structures first
+            top_seeds = _diversify_structures(seeds, cap=40)
             for s in top_seeds:
                 while job.state == "paused" and job.flag.value != 2:
                     await job.resume_event.wait()
@@ -1298,41 +1009,21 @@ class DiscoveryJobManager:
                     job.by_id[sid] = s
                     await self._emit_structure_throttled(job, s)
 
-            # Track 1: Parallel multi-expiry Tent-EV-Vol MILP frontier
-            def _wrap(t: tent_discovery.TentMilpTask) -> _WindowTask:
-                tdict = {
-                    "wave": t.wave,
-                    "window": list(t.window),
-                    "hold_days": t.hold_days,
-                    "core_sd": t.core_sd,
-                    "bpr_cap": t.bpr_cap,
-                    "relaxation_level": t.relaxation_level,
-                    "drop_volga": t.drop_volga,
-                    "drop_anti": t.drop_anti,
-                    "relaxations": list(t.relaxations),
-                }
-                return _WindowTask(
-                    wave=t.wave,
-                    window=t.window,
-                    hold_days=t.hold_days,
-                    relaxation_level=t.relaxation_level,
-                    relaxations=list(t.relaxations),
-                    tent_task=tdict,
-                )
-
-            job.pending.extend(_wrap(t) for t in tent_tasks)
-            node_budget = int(min(base_rules.node_limit, 1200))
+            # Drain Pass-1 globally LP-ranked ratio-capable MILP queue
+            job.pending.extend(pass1_tasks)
+            node_budget = int(min(base_rules.node_limit, 1500))
             await self._drain_queue(
                 job,
                 base_rules,
                 node_budget=node_budget,
+                enumerate_count=job.enumerate_count,
                 emit_wave_start=False,
             )
             if job.flag.value == 2:
                 return
 
             # Adaptive relaxation ONLY if strict pass yielded zero structures
-            if not job.by_id and base_rules.allow_relaxation and tent_tasks:
+            if not job.by_id and base_rules.allow_relaxation and candidates:
                 rel_meta = [
                     {"constraint": "core_sd", "from": base_rules.plateau_sd, "to": 0.85},
                     {"constraint": "volga_floor", "from": ">= 0", "to": "relaxed"},
@@ -1348,26 +1039,43 @@ class DiscoveryJobManager:
                         "reason": "strict_yielded_zero",
                     },
                 )
-                relaxed_tasks = [
-                    tent_discovery.TentMilpTask(
+                rel_source = feasible_tasks[:12] if feasible_tasks else [
+                    _WindowTask(
                         wave=t.wave,
                         window=t.window,
                         hold_days=t.hold_days,
-                        core_sd=min(t.core_sd, 0.85),
-                        bpr_cap=t.bpr_cap,
                         relaxation_level=1,
-                        drop_volga=True,
-                        drop_anti=True,
-                        relaxations=tuple(rel_meta),
+                        tent_task=_task_to_dict(t),
                     )
-                    for t in tent_tasks[:12]
+                    for t in candidates[:12]
                 ]
+                relaxed_tasks: List[_WindowTask] = []
+                for wt in rel_source:
+                    td = dict(wt.tent_task or {})
+                    td["core_sd"] = min(float(td.get("core_sd", 0.85)), 0.85)
+                    td["relaxation_level"] = 1
+                    td["drop_volga"] = True
+                    td["drop_anti"] = True
+                    td["relaxations"] = list(rel_meta)
+                    relaxed_tasks.append(
+                        _WindowTask(
+                            wave=wt.wave,
+                            window=wt.window,
+                            hold_days=wt.hold_days,
+                            relaxation_level=1,
+                            lp_bound=wt.lp_bound,
+                            lp_prescreened=False,
+                            relaxations=list(rel_meta),
+                            tent_task=td,
+                        )
+                    )
                 job.windows_total += len(relaxed_tasks)
-                job.pending.extend(_wrap(t) for t in relaxed_tasks)
+                job.pending.extend(relaxed_tasks)
                 await self._drain_queue(
                     job,
                     base_rules,
                     node_budget=node_budget,
+                    enumerate_count=job.enumerate_count,
                     emit_wave_start=False,
                 )
                 if job.flag.value == 2:
@@ -1389,7 +1097,6 @@ class DiscoveryJobManager:
             if stopped and job.executor is not None:
                 job.executor.shutdown(wait=False, cancel_futures=True)
                 job.executor = None
-                self._cleanup_job_memmaps(job)
             elif job.executor is not None and not job.node_limit_tasks:
                 job.executor.shutdown(wait=False, cancel_futures=True)
                 job.executor = None

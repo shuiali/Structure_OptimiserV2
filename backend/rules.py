@@ -30,6 +30,7 @@ class SolverRules(BaseModel):
     phi_entry: float = Field(default=0.25, ge=0.0, le=1.0)
     phi_exit: float = Field(default=0.25, ge=0.0, le=1.0)
     fee_per_side: float = Field(default=1.50, ge=0.0)
+    rv_iv_ratio: float = Field(default=0.85, ge=0.50, le=1.50)
 
     # Optional velocity & front-theta toggles (OFF by default)
     velocity_on: bool = False

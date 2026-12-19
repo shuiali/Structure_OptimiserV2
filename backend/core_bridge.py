@@ -813,3 +813,211 @@ def run_mc_paths(
         s0, r, iv_atm_e1, rv_iv, rho_down, rho_up, vol_of_vol, stickiness,
         bpr, target_usd, stop_loss_usd, n_paths, seed, n_sample_paths,
     )
+
+
+def build_bpr_stress_numpy(
+    f0: Sequence[float] | np.ndarray,
+    k: Sequence[float] | np.ndarray,
+    t_tr: Sequence[float] | np.ndarray,
+    t_cal: Sequence[float] | np.ndarray,
+    iv0: Sequence[float] | np.ndarray,
+    carry: Sequence[float] | np.ndarray,
+    exec_buy: Sequence[float] | np.ndarray,
+    exec_sell: Sequence[float] | np.ndarray,
+    half_spread: Sequence[float] | np.ndarray,
+    is_call: Sequence[bool] | np.ndarray,
+    g_stress: Sequence[float] | np.ndarray,
+    shocks: Sequence[float] | np.ndarray,
+    s0: float,
+    rate: float,
+    tau_e1_tr: float,
+    tau_e1_cal: float,
+    phi_exit: float,
+    fee_per_side: float,
+) -> Tuple[np.ndarray, np.ndarray]:
+    f0_a = np.asarray(f0, dtype=np.float64)
+    k_a = np.asarray(k, dtype=np.float64)
+    tt_a = np.asarray(t_tr, dtype=np.float64)
+    tc_a = np.asarray(t_cal, dtype=np.float64)
+    iv_a = np.asarray(iv0, dtype=np.float64)
+    ca_a = np.asarray(carry, dtype=np.float64)
+    eb_a = np.asarray(exec_buy, dtype=np.float64)
+    es_a = np.asarray(exec_sell, dtype=np.float64)
+    hs_a = np.asarray(half_spread, dtype=np.float64)
+    ic_a = np.asarray(is_call, dtype=bool)
+    gs_a = np.asarray(g_stress, dtype=np.float64)
+    sh_a = np.asarray(shocks, dtype=np.float64)
+
+    nc = len(f0_a)
+    n_spots = len(gs_a)
+    n_shocks = len(sh_a)
+    n_stress = n_spots * n_shocks
+
+    t_rem_tr = np.maximum(0.0, tt_a - float(tau_e1_tr))
+    t_rem_cal = np.maximum(0.0, tc_a - float(tau_e1_cal))
+    carry_disc = np.exp(ca_a * float(tau_e1_cal))
+
+    spot_grid = np.repeat(gs_a, n_shocks)
+    shock_grid = np.tile(sh_a, n_spots)
+
+    fwd_mat = (f0_a[None, :] * spot_grid[:, None]) / (float(s0) * carry_disc[None, :])
+    iv_mat = np.clip(iv_a[None, :] + shock_grid[:, None], 0.04, 2.50)
+
+    k_mat = np.broadcast_to(k_a[None, :], (n_stress, nc))
+    tt_mat = np.broadcast_to(t_rem_tr[None, :], (n_stress, nc))
+    tc_mat = np.broadcast_to(t_rem_cal[None, :], (n_stress, nc))
+    s_mat = np.broadcast_to(spot_grid[:, None], (n_stress, nc))
+    call_mat = np.broadcast_to(ic_a[None, :], (n_stress, nc))
+
+    val_flat = black76_batch(
+        fwd_mat.reshape(-1),
+        k_mat.reshape(-1),
+        tt_mat.reshape(-1),
+        tc_mat.reshape(-1),
+        float(rate),
+        iv_mat.reshape(-1),
+        s_mat.reshape(-1),
+        call_mat.reshape(-1),
+    )[0]
+    val_mat = 100.0 * val_flat.reshape(n_stress, nc)
+
+    buy_cost = (100.0 * eb_a + 100.0 * float(phi_exit) * hs_a + 2.0 * float(fee_per_side))[None, :]
+    sell_net = (100.0 * es_a - 100.0 * float(phi_exit) * hs_a - 2.0 * float(fee_per_side))[None, :]
+    return val_mat - buy_cost, sell_net - val_mat
+
+
+def build_bpr_stress(
+    f0: Sequence[float] | np.ndarray,
+    k: Sequence[float] | np.ndarray,
+    t_tr: Sequence[float] | np.ndarray,
+    t_cal: Sequence[float] | np.ndarray,
+    iv0: Sequence[float] | np.ndarray,
+    carry: Sequence[float] | np.ndarray,
+    exec_buy: Sequence[float] | np.ndarray,
+    exec_sell: Sequence[float] | np.ndarray,
+    half_spread: Sequence[float] | np.ndarray,
+    is_call: Sequence[bool] | np.ndarray,
+    g_stress: Sequence[float] | np.ndarray,
+    shocks: Sequence[float] | np.ndarray,
+    s0: float,
+    rate: float,
+    tau_e1_tr: float,
+    tau_e1_cal: float,
+    phi_exit: float,
+    fee_per_side: float,
+) -> Tuple[np.ndarray, np.ndarray]:
+    if USING_RUST and hasattr(spx_core, "build_bpr_stress_rs"):
+        nc = len(f0)
+        n_stress = len(g_stress) * len(shocks)
+        sp_flat, sm_flat = spx_core.build_bpr_stress_rs(
+            np.asarray(f0, dtype=np.float64).tolist(),
+            np.asarray(k, dtype=np.float64).tolist(),
+            np.asarray(t_tr, dtype=np.float64).tolist(),
+            np.asarray(t_cal, dtype=np.float64).tolist(),
+            np.asarray(iv0, dtype=np.float64).tolist(),
+            np.asarray(carry, dtype=np.float64).tolist(),
+            np.asarray(exec_buy, dtype=np.float64).tolist(),
+            np.asarray(exec_sell, dtype=np.float64).tolist(),
+            np.asarray(half_spread, dtype=np.float64).tolist(),
+            [bool(x) for x in is_call],
+            np.asarray(g_stress, dtype=np.float64).tolist(),
+            np.asarray(shocks, dtype=np.float64).tolist(),
+            float(s0),
+            float(rate),
+            float(tau_e1_tr),
+            float(tau_e1_cal),
+            float(phi_exit),
+            float(fee_per_side),
+        )
+        return (
+            np.asarray(sp_flat, dtype=np.float64).reshape(n_stress, nc),
+            np.asarray(sm_flat, dtype=np.float64).reshape(n_stress, nc),
+        )
+    return build_bpr_stress_numpy(
+        f0, k, t_tr, t_cal, iv0, carry, exec_buy, exec_sell, half_spread, is_call,
+        g_stress, shocks, s0, rate, tau_e1_tr, tau_e1_cal, phi_exit, fee_per_side,
+    )
+
+
+def discover_rust_candidates(
+    exp_idx: Sequence[int],
+    strike: Sequence[float],
+    f0: Sequence[float],
+    t_tr: Sequence[float],
+    t_cal: Sequence[float],
+    iv: Sequence[float],
+    carry: Sequence[float],
+    bid: Sequence[float],
+    ask: Sequence[float],
+    mid: Sequence[float],
+    delta: Sequence[float],
+    theta_per_td: Sequence[float],
+    volga: Sequence[float],
+    is_call: Sequence[bool],
+    exp_t_tr: Sequence[float],
+    exp_t_cal: Sequence[float],
+    exp_atm_iv: Sequence[float],
+    exp_dte_tr: Sequence[float],
+    s0: float,
+    rate: float,
+    phi_entry: float,
+    phi_exit: float,
+    fee_per_side: float,
+    rv_iv_ratio: float,
+    beta_s: float,
+    bpr_min: float,
+    bpr_cap: float,
+    bpr_conservative: bool,
+    velocity_on: bool,
+    rho_min: float,
+    theta_min: float,
+    short_front_theta: bool,
+    include_triples: bool,
+    drop_anti_core: bool,
+    min_legs: int,
+    max_legs: int,
+    max_qty: int,
+    hold_grid: Sequence[int],
+) -> Optional[List[Tuple[List[Tuple[int, int]], int, str, float]]]:
+    if not (USING_RUST and hasattr(spx_core, "discover_rust_candidates_rs")):
+        return None
+    return spx_core.discover_rust_candidates_rs(
+        [int(x) for x in exp_idx],
+        [float(x) for x in strike],
+        [float(x) for x in f0],
+        [float(x) for x in t_tr],
+        [float(x) for x in t_cal],
+        [float(x) for x in iv],
+        [float(x) for x in carry],
+        [float(x) for x in bid],
+        [float(x) for x in ask],
+        [float(x) for x in mid],
+        [float(x) for x in delta],
+        [float(x) for x in theta_per_td],
+        [float(x) for x in volga],
+        [bool(x) for x in is_call],
+        [float(x) for x in exp_t_tr],
+        [float(x) for x in exp_t_cal],
+        [float(x) for x in exp_atm_iv],
+        [float(x) for x in exp_dte_tr],
+        float(s0),
+        float(rate),
+        float(phi_entry),
+        float(phi_exit),
+        float(fee_per_side),
+        float(rv_iv_ratio),
+        float(beta_s),
+        float(bpr_min),
+        float(bpr_cap),
+        bool(bpr_conservative),
+        bool(velocity_on),
+        float(rho_min),
+        float(theta_min),
+        bool(short_front_theta),
+        bool(include_triples),
+        bool(drop_anti_core),
+        int(min_legs),
+        int(max_legs),
+        int(max_qty),
+        [int(x) for x in hold_grid],
+    )

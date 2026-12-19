@@ -346,3 +346,95 @@ def test_snapshot_immutable():
     assert s1["snapshot_id"] == s2["snapshot_id"]
     assert s1["as_of"] == s2["as_of"]
     assert s1["expirations"][0]["dte_trading"] == s2["expirations"][0]["dte_trading"]
+
+
+def test_bpr_stress_rust_numpy_parity():
+    assert core_bridge.USING_RUST, "Expected Rust spx_core to be active"
+    snap = feed.generate_synthetic_chain("SPX", "synthetic_contango", seed=42)
+    e1 = snap["expirations"][2]
+    e2 = snap["expirations"][5]
+    contracts = e1["contracts"][:6] + e2["contracts"][:6]
+    s0 = float(snap["spot"])
+    rate = float(snap["rate"])
+    f0 = np.array([float(c["forward"]) for c in contracts], dtype=np.float64)
+    k = np.array([float(c["strike"]) for c in contracts], dtype=np.float64)
+    tt = np.array([float(c["t_tr"]) for c in contracts], dtype=np.float64)
+    tc = np.array([float(c["t_cal"]) for c in contracts], dtype=np.float64)
+    iv0 = np.array([float(c["iv"]) for c in contracts], dtype=np.float64)
+    carry = np.array([float(c.get("carry", rate)) for c in contracts], dtype=np.float64)
+    eb = np.array([pricing.exec_price(float(c["bid"]), float(c["ask"]), float(c["mid"]), +1, 0.25) for c in contracts], dtype=np.float64)
+    es = np.array([pricing.exec_price(float(c["bid"]), float(c["ask"]), float(c["mid"]), -1, 0.25) for c in contracts], dtype=np.float64)
+    hs = np.array([0.5 * max(0.0, float(c["ask"]) - float(c["bid"])) for c in contracts], dtype=np.float64)
+    ic = np.array([c["option_type"] == "C" for c in contracts], dtype=bool)
+    _, g_stress = bpr.build_bpr_grids(s0, k.tolist())
+    tau_e1_tr = float(e1["t_tr"])
+    tau_e1_cal = float(e1["t_cal"])
+
+    sp_rs, sm_rs = core_bridge.build_bpr_stress(
+        f0, k, tt, tc, iv0, carry, eb, es, hs, ic, g_stress, bpr.STRESS_SHOCKS,
+        s0, rate, tau_e1_tr, tau_e1_cal, 0.25, 1.50,
+    )
+    sp_np, sm_np = core_bridge.build_bpr_stress_numpy(
+        f0, k, tt, tc, iv0, carry, eb, es, hs, ic, g_stress, bpr.STRESS_SHOCKS,
+        s0, rate, tau_e1_tr, tau_e1_cal, 0.25, 1.50,
+    )
+    assert np.max(np.abs(sp_rs - sp_np)) < 1e-9
+    assert np.max(np.abs(sm_rs - sm_np)) < 1e-9
+
+
+def test_tau_h_cal_python_ts_parity(tmp_path: Path):
+    snap = feed.generate_synthetic_chain("SPX", "synthetic_contango", seed=42)
+    s0 = float(snap["spot"])
+    r = float(snap["rate"])
+    exps = snap["expirations"]
+    e1 = exps[4]
+    e2 = exps[8]
+    c_short = e1["contracts"][len(e1["contracts"]) // 2]
+    c_long = e2["contracts"][len(e2["contracts"]) // 2]
+    h_days = 7.0
+    tau_h_tr = h_days / clock.TRADING_DAYS_PER_YEAR
+    tau_h_cal = tau_h_tr * (float(e1["t_cal"]) / max(float(e1["t_tr"]), 1e-9))
+    exp_t_tr = [float(e["t_tr"]) for e in exps]
+    exp_atm_iv = [float(e["atm_iv"]) for e in exps]
+
+    # Backend scenario matrix evaluation at z=0, VOL_CORR (eta=0.0, beta_s=-0.8)
+    ratio_map = {
+        e["expiration"]: pricing.compute_two_way_atm_ratio(exp_t_tr, exp_atm_iv, float(e["t_tr"]), tau_h_tr)
+        for e in exps
+    }
+    pair = [(c_short, -1), (c_long, 1)]
+    f0 = np.array([float(c["forward"]) for c, _ in pair], dtype=np.float64)
+    k = np.array([float(c["strike"]) for c, _ in pair], dtype=np.float64)
+    tt = np.array([float(c["t_tr"]) for c, _ in pair], dtype=np.float64)
+    tc = np.array([float(c["t_cal"]) for c, _ in pair], dtype=np.float64)
+    iv0 = np.array([float(c["iv"]) * ratio_map[c["expiration"]] for c, _ in pair], dtype=np.float64)
+    carry = np.array([float(c.get("carry", r)) for c, _ in pair], dtype=np.float64)
+    skew = np.zeros(2, dtype=np.float64)
+    eb = np.array([pricing.exec_price(float(c["bid"]), float(c["ask"]), float(c["mid"]), +1, 0.25) for c, _ in pair], dtype=np.float64)
+    es = np.array([pricing.exec_price(float(c["bid"]), float(c["ask"]), float(c["mid"]), -1, 0.25) for c, _ in pair], dtype=np.float64)
+    hs = np.array([0.5 * max(0.0, float(c["ask"]) - float(c["bid"])) for c, _ in pair], dtype=np.float64)
+    ic = np.array([c["option_type"] == "C" for c, _ in pair], dtype=bool)
+    pp, pm = core_bridge.build_scenario_matrices(
+        f0, k, tt, tc, r, iv0, carry, skew, eb, es, hs, ic,
+        s0, s0 * float(e1["atm_iv"]) * math.sqrt(tau_h_tr), tau_h_tr, tau_h_cal,
+        np.array([0.0]), -0.8, 0.0, 0.03, 0.25, 1.50,
+    )
+    py_pnl = float(pm[0, 0, 1] + pp[1, 0, 1])
+
+    ts_file = Path(__file__).resolve().parent.parent / "frontend" / "src" / "math" / "black76.ts"
+    esbuild_bin = Path(__file__).resolve().parent.parent / "frontend" / "node_modules" / ".bin" / "esbuild"
+    bundle_js = tmp_path / "black76_tau.mjs"
+    subprocess.run([str(esbuild_bin), str(ts_file), "--bundle", "--format=esm", f"--outfile={bundle_js}"], check=True, capture_output=True, text=True)
+    legs = [{**c, "qty": q} for c, q in pair]
+    driver = tmp_path / "run_tau.mjs"
+    driver.write_text(
+        f"""
+import * as m from {json.dumps(bundle_js.as_uri())};
+const pt = m.evaluatePositionAtPoint({json.dumps(legs)}, {s0}, {s0}, {h_days}, {r}, {json.dumps(exp_t_tr)}, {json.dumps(exp_atm_iv)}, 'realistic', -0.8, 0.0, 0.0, 0.25, 0.25, 1.50);
+console.log(JSON.stringify(pt));
+""",
+        encoding="utf-8",
+    )
+    proc = subprocess.run(["node", str(driver)], check=True, capture_output=True, text=True)
+    ts_pnl = float(json.loads(proc.stdout)["pnl_usd"])
+    assert abs(ts_pnl - py_pnl) <= 0.05, f"TS={ts_pnl:.4f} vs Py={py_pnl:.4f}"

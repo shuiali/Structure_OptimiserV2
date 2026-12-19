@@ -123,6 +123,7 @@ export interface SolverRules {
   phi_entry: number;
   phi_exit: number;
   fee_per_side: number;
+  rv_iv_ratio: number;
   velocity_on: boolean;
   rho_min: number;
   theta_min: number;
@@ -159,6 +160,7 @@ export const DEFAULT_SOLVER_RULES: SolverRules = {
   phi_entry: 0.25,
   phi_exit: 0.25,
   fee_per_side: 1.5,
+  rv_iv_ratio: 0.85,
   velocity_on: false,
   rho_min: 0.12,
   theta_min: 0.002,
@@ -230,6 +232,7 @@ export interface StructurePayload {
     win_prob_pct?: number;
     atm_pnl_vol_down?: number;
     atm_pnl_vol_up?: number;
+    min_core_vol_pnl?: number;
     greeks: {
       delta: number;
       gamma: number;
